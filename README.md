@@ -1,0 +1,41 @@
+# Saathi
+
+A voice assistant for Android that sees the screen and operates the phone for you. No root.
+You talk, it taps, swipes, types and opens apps. The model behind it is Google Gemini Live, on your own API key.
+
+"Saathi" and `com.yumelabs.saathi` are working names.
+
+## How it works
+
+| Part | File | What it does |
+|---|---|---|
+| Eyes and hands | `ControlService.kt` | An accessibility service. Takes a picture of the screen about once a second, reads the screen as text, and performs taps, swipes, typing and system keys. Draws the floating stop button. |
+| The session | `SessionService.kt` | A foreground service. Connects to Gemini, streams the microphone and screen pictures up, plays the reply, and runs the actions Gemini asks for. Ends after 10 minutes. |
+| The connection | `GeminiLive.kt` | The Gemini Live WebSocket (`BidiGenerateContent`): setup, audio, pictures, tool calls and results. |
+| Sound | `AudioIo.kt` | 16 kHz microphone in, 24 kHz speech out, with the phone's echo canceller on. |
+| Actions and instructions | `Tools.kt` | The eight actions the model may ask for, and its system prompt, including the safety rules. |
+| Settings | `Prefs.kt` | The API key (encrypted with a key in the phone's keystore) and the model name. |
+| Screen | `MainActivity.kt` | One Compose screen: start and stop, a live log, and the setup steps. |
+
+The actions are `tap`, `swipe`, `scroll`, `type_text`, `press_key`, `open_app`, `list_apps` and `read_screen`.
+Positions are 0 to 1000 across the screen, so they do not depend on the phone's resolution.
+
+## Install on a phone
+
+1. Download `saathi.apk` from the [preview release](../../releases/tag/preview) and install it.
+2. Open Saathi and paste a Gemini API key from [Google AI Studio](https://aistudio.google.com). Tap **Check key and find models** and pick a live model if the default is not offered for your key.
+3. Allow the microphone.
+4. Turn on **Saathi phone control** in Settings, Accessibility, Installed apps. On Android 13 and later a sideloaded app's switch is greyed out at first: open the app's App info, tap the three dots, choose **Allow restricted settings**, then try again.
+5. Tap **Start** and say what you want.
+
+Stop a session with the round button on the right edge of the screen, the notification, or the app.
+
+## Safety and privacy
+
+- During a session, the microphone audio and pictures of the screen go to Google. On a free API key Google may use them to improve its products. Stop the session before opening banking apps, passwords or private chats.
+- The model is told to take instructions only from the user, to ask before sending, paying, buying, deleting or installing, and never to type passwords or codes. The app also refuses to type into password fields.
+- Screens that block capture (most banking apps) arrive as black pictures.
+
+## Build
+
+Builds run in GitHub Actions only (`.github/workflows/build.yml`). Every push to `main` replaces the APK on the `preview` release. The APK is signed with the throwaway key in `keystore/`, so each build installs over the last one.

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Saathi</string>
+    <string name="control_label">Saathi phone control</string>
+    <string name="control_summary">Lets Saathi see the screen and tap, swipe and type for you.</string>
+    <string name="control_description">While a Saathi session is running, this lets Saathi see what is on the screen and tap, swipe and type for you. Screenshots and your voice go to Google Gemini only during a session you started. Nothing happens when no session is running.</string>
+    <string name="notification_channel">Voice session</string>
+    <string name="notification_title">Saathi is listening</string>
+    <string name="notification_text">It can see your screen and act on it. Tap Stop to end.</string>
+    <string name="notification_stop">Stop</string>
+    <string name="bubble_stop">Stop Saathi</string>
+</resources>

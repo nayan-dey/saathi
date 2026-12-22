@@ -1,0 +1,19 @@
+# Gradle
+.gradle/
+build/
+local.properties
+
+# IDE
+.idea/
+*.iml
+.kotlin/
+
+# OS
+.DS_Store
+
+# Signing keys. The only key in the repo is keystore/saathi-preview.p12 (test builds).
+*.jks
+*.keystore
+*.p12
+!keystore/saathi-preview.p12
+out/

@@ -1,0 +1,405 @@
+package com.yumelabs.saathi
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
+import android.os.IBinder
+import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * One voice session. It connects to Gemini, streams the microphone and pictures of the screen
+ * up, plays the reply, and runs the actions Gemini asks for through [ControlService].
+ * It is a foreground service so the session keeps going while the user is in other apps.
+ */
+class SessionService : Service(), GeminiLive.Listener {
+
+    private class ToolCall(val id: String, val name: String, val args: JSONObject)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val toolCalls = Channel<ToolCall>(Channel.UNLIMITED)
+    private val pendingTools = AtomicInteger(0)
+    private val cancelledTools: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+    private val frameMutex = Mutex()
+    private val begun = AtomicBoolean(false)
+    private val ended = AtomicBoolean(false)
+
+    @Volatile private var live: GeminiLive? = null
+    @Volatile private var audio: AudioIo? = null
+    private var lastFrameHash = 0
+    private var lastFrameAt = 0L
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            end(null)
+            return START_NOT_STICKY
+        }
+        // Android wants the notification up after every start request, before anything can fail.
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } catch (e: Exception) {
+            begun.set(true)
+            end("Android did not let the session start: ${e.message ?: e.javaClass.simpleName}")
+            return START_NOT_STICKY
+        }
+        if (ended.get()) {
+            // A start request reached a session that is already shutting down.
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (begun.compareAndSet(false, true)) begin()
+        return START_NOT_STICKY
+    }
+
+    private fun begin() {
+        val prefs = Prefs(this)
+        val apiKey = prefs.apiKey
+        when {
+            apiKey.isBlank() -> return end("Add your Gemini API key first.")
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ->
+                return end("Saathi needs the microphone permission.")
+            ControlService.instance == null ->
+                return end("Turn on \"Saathi phone control\" in Accessibility settings first.")
+        }
+        SessionState.startFresh()
+        SessionState.phase.value = Phase.CONNECTING
+        SessionState.line(Who.INFO, "Connecting to ${prefs.model}")
+
+        scope.launch {
+            for (call in toolCalls) handleTool(call)
+        }
+        val connection = GeminiLive(apiKey, prefs.model, this)
+        live = connection
+        connection.connect()
+    }
+
+    // ---- Events from Gemini (network thread) ----
+
+    override fun onReady() {
+        scope.launch {
+            val io = AudioIo(this@SessionService)
+            if (!io.start { pcm -> live?.sendAudio(pcm) }) {
+                end("The microphone could not be opened. Another app may be using it.")
+                return@launch
+            }
+            audio = io
+            if (ended.get()) {
+                io.stop()
+                return@launch
+            }
+            SessionState.phase.value = Phase.LISTENING
+            SessionState.line(Who.INFO, "Connected. Say what you want done.")
+
+            launch {
+                while (isActive) {
+                    pushFrame(force = false)
+                    delay(FRAME_PAUSE_MS)
+                }
+            }
+            launch {
+                delay(MAX_SESSION_MS)
+                SessionState.line(Who.INFO, "Session ended after 10 minutes.")
+                end(null)
+            }
+        }
+    }
+
+    override fun onAudio(pcm: ByteArray) {
+        audio?.play(pcm)
+        if (SessionState.phase.value == Phase.LISTENING) SessionState.phase.value = Phase.SPEAKING
+    }
+
+    override fun onInterrupted() {
+        audio?.interrupt()
+        SessionState.endTurn()
+        if (SessionState.phase.value == Phase.SPEAKING) SessionState.phase.value = Phase.LISTENING
+    }
+
+    override fun onTurnComplete() {
+        SessionState.endTurn()
+        if (SessionState.phase.value == Phase.SPEAKING) SessionState.phase.value = Phase.LISTENING
+    }
+
+    override fun onHeard(text: String) = SessionState.speech(Who.YOU, text)
+
+    override fun onSaid(text: String) = SessionState.speech(Who.SAATHI, text)
+
+    override fun onToolCall(id: String, name: String, args: JSONObject) {
+        pendingTools.incrementAndGet()
+        toolCalls.trySend(ToolCall(id, name, args))
+    }
+
+    override fun onToolCancelled(ids: List<String>) {
+        cancelledTools.addAll(ids.filter { it.isNotEmpty() })
+    }
+
+    override fun onClosed(reason: String) = end(reason)
+
+    // ---- Screen pictures ----
+
+    /**
+     * Sends a picture of the screen. An unchanged screen is sent only every few seconds, which
+     * saves data and free-tier quota. [force] sends it regardless, used right after an action.
+     */
+    private suspend fun pushFrame(force: Boolean) = frameMutex.withLock {
+        val control = ControlService.instance ?: return@withLock
+        val connection = live ?: return@withLock
+        val jpeg = control.screenshotJpeg() ?: return@withLock
+        val hash = jpeg.contentHashCode()
+        val now = SystemClock.uptimeMillis()
+        if (!force && hash == lastFrameHash && now - lastFrameAt < UNCHANGED_RESEND_MS) return@withLock
+        if (connection.sendFrame(jpeg)) {
+            lastFrameHash = hash
+            lastFrameAt = now
+        }
+    }
+
+    // ---- Actions ----
+
+    private suspend fun handleTool(call: ToolCall) {
+        try {
+            if (cancelledTools.remove(call.id)) return
+            SessionState.phase.value = Phase.ACTING
+            val result = try {
+                runTool(call.name, call.args)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failure("The action failed: ${e.message ?: e.javaClass.simpleName}")
+            }
+            if (!cancelledTools.remove(call.id)) live?.sendToolResponse(call.id, call.name, result)
+        } finally {
+            if (pendingTools.decrementAndGet() <= 0 && SessionState.phase.value == Phase.ACTING) {
+                SessionState.phase.value = Phase.LISTENING
+            }
+        }
+    }
+
+    private fun success(note: String = "done") = JSONObject().put("result", note)
+
+    private fun failure(reason: String) = JSONObject().put("error", reason)
+
+    /** Waits for the screen to settle after an action, then shows Gemini what it looks like now. */
+    private suspend fun afterAction(result: JSONObject): JSONObject {
+        delay(SETTLE_MS)
+        pushFrame(force = true)
+        return result
+    }
+
+    private suspend fun runTool(name: String, args: JSONObject): JSONObject {
+        val control = ControlService.instance
+            ?: return failure("Phone control is switched off. Ask the user to turn it on in Accessibility settings.")
+        val (width, height) = control.screenSize()
+
+        fun pixelX(key: String) = (args.optDouble(key, -1.0).coerceIn(0.0, 1000.0) / 1000.0 * width).toFloat().coerceIn(1f, width - 1f)
+        fun pixelY(key: String) = (args.optDouble(key, -1.0).coerceIn(0.0, 1000.0) / 1000.0 * height).toFloat().coerceIn(1f, height - 1f)
+        fun missing(vararg keys: String) = keys.firstOrNull { !args.has(it) }
+
+        return when (name) {
+            Tools.TAP -> {
+                missing("x", "y")?.let { return failure("Missing $it.") }
+                val long = args.optBoolean("long_press", false)
+                SessionState.line(Who.ACTION, "${if (long) "Long press" else "Tap"} at ${args.optInt("x")}, ${args.optInt("y")}")
+                val ok = control.tap(pixelX("x"), pixelY("y"), long)
+                afterAction(if (ok) success() else failure("Android did not perform the tap."))
+            }
+
+            Tools.SWIPE -> {
+                missing("from_x", "from_y", "to_x", "to_y")?.let { return failure("Missing $it.") }
+                SessionState.line(Who.ACTION, "Swipe")
+                val ok = control.swipe(pixelX("from_x"), pixelY("from_y"), pixelX("to_x"), pixelY("to_y"))
+                afterAction(if (ok) success() else failure("Android did not perform the swipe."))
+            }
+
+            Tools.SCROLL -> {
+                val direction = args.optString("direction")
+                val midX = width / 2f
+                val midY = height / 2f
+                val reachX = width * 0.30f
+                val reachY = height * 0.25f
+                // Seeing what is further down means dragging the content up, and so on.
+                val ok = when (direction) {
+                    "down" -> control.swipe(midX, midY + reachY, midX, midY - reachY)
+                    "up" -> control.swipe(midX, midY - reachY, midX, midY + reachY)
+                    "right" -> control.swipe(midX + reachX, midY, midX - reachX, midY)
+                    "left" -> control.swipe(midX - reachX, midY, midX + reachX, midY)
+                    else -> return failure("direction must be up, down, left or right.")
+                }
+                SessionState.line(Who.ACTION, "Scroll $direction")
+                afterAction(if (ok) success() else failure("Android did not perform the scroll."))
+            }
+
+            Tools.TYPE_TEXT -> {
+                val text = args.optString("text")
+                if (text.isEmpty()) return failure("Missing text.")
+                SessionState.line(Who.ACTION, "Type \"${text.take(60)}\"")
+                val problem = control.typeText(text, args.optBoolean("replace", false))
+                if (problem != null) return failure(problem)
+                if (args.optBoolean("submit", false)) {
+                    delay(250)
+                    if (!control.pressEnter()) {
+                        return afterAction(success("Typed, but this field has no enter key. Tap the search or send button."))
+                    }
+                }
+                afterAction(success())
+            }
+
+            Tools.PRESS_KEY -> {
+                val key = args.optString("key")
+                if (key !in Tools.KEYS) return failure("key must be one of ${Tools.KEYS.joinToString()}.")
+                SessionState.line(Who.ACTION, "Press $key")
+                afterAction(if (control.pressKey(key)) success() else failure("Could not press $key here."))
+            }
+
+            Tools.OPEN_APP -> {
+                val wanted = args.optString("name")
+                val opened = control.openApp(wanted)
+                if (opened == null) {
+                    val word = wanted.trim().substringBefore(' ')
+                    val close = control.launchableApps().map { it.first }
+                        .filter { word.isNotEmpty() && it.contains(word, ignoreCase = true) }
+                        .take(8)
+                    return failure(
+                        if (close.isEmpty()) "No installed app is called \"$wanted\". Use list_apps to see what is installed."
+                        else "No exact match for \"$wanted\". Similar apps: ${close.joinToString()}."
+                    )
+                }
+                SessionState.line(Who.ACTION, "Open $opened")
+                afterAction(success("Opened $opened."))
+            }
+
+            Tools.LIST_APPS -> {
+                val query = args.optString("query").trim()
+                val names = control.launchableApps().map { it.first }
+                    .filter { query.isEmpty() || it.contains(query, ignoreCase = true) }
+                    .take(60)
+                success(if (names.isEmpty()) "No apps match." else names.joinToString())
+            }
+
+            Tools.READ_SCREEN -> {
+                SessionState.line(Who.ACTION, "Read the screen")
+                success(control.describeScreen())
+            }
+
+            else -> failure("Unknown action $name.")
+        }
+    }
+
+    // ---- From the app screen ----
+
+    fun sendText(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        audio?.interrupt()
+        SessionState.line(Who.YOU, clean)
+        live?.sendText(clean)
+    }
+
+    // ---- Ending ----
+
+    /** Ends the session once. [problem] is shown to the user as the reason, or null for a normal stop. */
+    fun end(problem: String?) {
+        if (!ended.compareAndSet(false, true)) return
+        if (problem != null) {
+            SessionState.error.value = problem
+            SessionState.line(Who.INFO, problem)
+        }
+        SessionState.endTurn()
+        SessionState.phase.value = Phase.IDLE
+        live?.close()
+        live = null
+        toolCalls.close()
+        scope.cancel()
+        val io = audio
+        audio = null
+        io?.stop()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        end(null)
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
+    private fun buildNotification(): Notification {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, getString(R.string.notification_channel), NotificationManager.IMPORTANCE_LOW)
+        )
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stop = PendingIntent.getService(
+            this, 1, Intent(this, SessionService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE,
+        )
+        return Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_mic)
+            .setContentTitle(getString(R.string.notification_title))
+            .setContentText(getString(R.string.notification_text))
+            .setContentIntent(open)
+            .setOngoing(true)
+            .addAction(
+                Notification.Action.Builder(
+                    Icon.createWithResource(this, R.drawable.ic_stop),
+                    getString(R.string.notification_stop),
+                    stop,
+                ).build()
+            )
+            .build()
+    }
+
+    companion object {
+        private const val ACTION_STOP = "com.yumelabs.saathi.STOP"
+        private const val CHANNEL_ID = "session"
+        private const val NOTIFICATION_ID = 1
+        private const val FRAME_PAUSE_MS = 250L // on top of the one second Android enforces between screenshots
+        private const val UNCHANGED_RESEND_MS = 5_000L
+        private const val SETTLE_MS = 600L
+        private const val MAX_SESSION_MS = 10 * 60 * 1000L
+
+        /** The running session, or null. */
+        @Volatile
+        var instance: SessionService? = null
+            private set
+
+        fun start(context: Context) {
+            context.startForegroundService(Intent(context, SessionService::class.java))
+        }
+
+        fun stop() {
+            instance?.end(null)
+        }
+    }
+}
