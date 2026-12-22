@@ -22,6 +22,8 @@ jobs:
     name: Build APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: write # to replace the "preview" release and move its tag
     env:
       # Each build gets a higher version code, so a new APK installs over the old one.
       SAATHI_VERSION_CODE: ${{ github.run_number }}
@@ -47,30 +49,10 @@ jobs:
           mkdir -p out
           cp app/build/outputs/apk/debug/app-debug.apk out/saathi.apk
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: saathi
-          path: out/*
-          retention-days: 7
-
-  preview:
-    name: Publish preview
-    needs: build
-    if: github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write # to replace the "preview" release and move its tag
-    concurrency:
-      group: preview-release
-      cancel-in-progress: false
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: saathi
-          path: out
-
+      # Published straight from this job. Passing the APK between jobs would need Actions
+      # artifact storage, which is full on this account; release files do not count towards it.
       - name: Replace the preview release
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_NUMBER: ${{ github.run_number }}
