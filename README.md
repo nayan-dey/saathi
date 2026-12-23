@@ -9,13 +9,14 @@ The app is called Plato. Its Android package id is still `com.yumelabs.saathi`, 
 
 | Part | File | What it does |
 |---|---|---|
-| Eyes and hands | `ControlService.kt` | An accessibility service. Takes a picture of the screen about once a second, reads the screen as text, and performs taps, swipes, typing and system keys. Draws the floating stop button. |
+| Eyes and hands | `ControlService.kt` | An accessibility service. Takes a picture of the screen about once a second, reads the screen as text, and performs taps, swipes, typing and system keys. Draws the floating stop button and the strip of live captions over other apps. |
 | The session | `SessionService.kt` | A foreground service. Connects to Gemini, streams the microphone and screen pictures up, plays the reply, and runs the actions Gemini asks for. Ends after 10 minutes. |
 | The connection | `GeminiLive.kt` | The Gemini Live WebSocket (`BidiGenerateContent`): setup, audio, pictures, tool calls and results. |
 | Sound | `AudioIo.kt` | 16 kHz microphone in, 24 kHz speech out, with the phone's echo canceller on. |
 | Actions and instructions | `Tools.kt` | The nine actions the model may ask for, and its system prompt, including the safety rules. |
-| Settings | `Prefs.kt` | The API key (encrypted with a key in the phone's keystore) and the model name. |
-| Screen | `MainActivity.kt` | One Compose screen: start and stop, a live log, and the setup steps. |
+| Settings | `Prefs.kt` | The API key (encrypted with a key in the phone's keystore), the model name, and whether captions show. |
+| Screens | `MainActivity.kt`, `HomeScreen.kt`, `SetupScreen.kt`, `Orb.kt`, `Theme.kt` | The home screen (the circle that starts and stops a session, the live conversation, a box for typed requests) and the setup screen. |
+| Pictures | `Demo.kt`, `scripts/shots.sh` | A made-up session that the cloud build photographs on an emulator. Put `[shots]` in a commit message to run it. |
 
 The actions are `tap`, `tap_text`, `swipe`, `scroll`, `type_text`, `press_key`, `open_app`, `list_apps` and `read_screen`.
 Each action waits for the screen to stop changing and returns the new screen as text, so the model plans its next step from what is really there.
@@ -27,7 +28,7 @@ Positions are 0 to 1000 across the screen, so they do not depend on the phone's 
 2. Open Plato and paste a Gemini API key from [Google AI Studio](https://aistudio.google.com). The default model, `gemini-4-live`, works on a free key. If a session will not start, tap **Check key and find models** and pick one from the list.
 3. Allow the microphone.
 4. Turn on **Plato phone control** in Settings, Accessibility, Installed apps. On Android 13 and later a sideloaded app's switch is greyed out at first: open the app's App info, tap the three dots, choose **Allow restricted settings**, then try again.
-5. Tap **Start** and say what you want.
+5. Tap the circle and say what you want, or type it.
 
 Stop a session with the round button on the right edge of the screen, the notification, or the app.
 
@@ -39,4 +40,4 @@ Stop a session with the round button on the right edge of the screen, the notifi
 
 ## Build
 
-Builds run in GitHub Actions only (`.github/workflows/build.yml`). Every push to `main` replaces the APK on the `preview` release. The APK is signed with the throwaway key in `keystore/`, so each build installs over the last one.
+Builds run in GitHub Actions only (`.github/workflows/build.yml`). Every push to `main` replaces the APK on the `preview` release. `shots.yml` puts pictures of every screen on the `shots` release. The APK is signed with the throwaway key in `keystore/`, so each build installs over the last one.

@@ -32,7 +32,12 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         refreshPermissions()
-        Demo.apply(this, intent)?.let { showSetup = it }
+        if (savedInstanceState == null) {
+            Demo.apply(this, intent)?.let { showSetup = it }
+        } else if (savedInstanceState.containsKey(STATE_SETUP)) {
+            // Turning the phone or switching dark mode rebuilds the screen. Stay where the user was.
+            showSetup = savedInstanceState.getBoolean(STATE_SETUP)
+        }
         setContent {
             PlatoTheme {
                 PlatoApp(
@@ -48,7 +53,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         Demo.apply(this, intent)?.let { showSetup = it }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        showSetup?.let { outState.putBoolean(STATE_SETUP, it) }
     }
 
     override fun onResume() {
@@ -60,6 +71,10 @@ class MainActivity : ComponentActivity() {
         micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         notificationsGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private companion object {
+        const val STATE_SETUP = "show_setup"
     }
 }
 

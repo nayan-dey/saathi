@@ -63,6 +63,9 @@ class ControlService : AccessibilityService() {
     private var lastShotAt = 0L
     private var bubbleJob: Job? = null
     private var captionJob: Job? = null
+
+    /** True while Plato's own screen is in front, where the floating button and caption only get in the way. */
+    private var inPlato = false
     private var caption: TextView? = null
     private var bubble: ImageView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
@@ -72,14 +75,19 @@ class ControlService : AccessibilityService() {
         instance = this
         SessionState.controlConnected.value = true
         bubbleJob?.cancel()
-        bubbleJob = scope.launch { SessionState.phase.collect { renderBubble(it) } }
+        bubbleJob = scope.launch {
+            SessionState.phase.collect {
+                inPlato = foregroundPackage() == packageName
+                renderBubble(it)
+            }
+        }
         captionJob?.cancel()
         captionJob = scope.launch {
             // Each new or growing line is shown, then cleared once nothing has changed for a while.
             SessionState.log.collectLatest { lines ->
                 val line = lines.lastOrNull()
                 // Inside Plato itself the same words are already on screen as the conversation.
-                val inPlato = foregroundPackage() == packageName
+                inPlato = foregroundPackage() == packageName
                 if (line == null || inPlato || SessionState.phase.value == Phase.IDLE || !Prefs(this@ControlService).captions) {
                     removeCaption()
                 } else {
@@ -114,7 +122,15 @@ class ControlService : AccessibilityService() {
         SessionState.controlConnected.value = false
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    /** The only events asked for are changes of window, which is when the app in front can change. */
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val now = foregroundPackage() == packageName
+        if (now == inPlato) return
+        inPlato = now
+        renderBubble(SessionState.phase.value)
+        if (now) removeCaption()
+    }
 
     override fun onInterrupt() = Unit
 
@@ -491,9 +507,9 @@ class ControlService : AccessibilityService() {
     // ---- The floating stop button ----
 
     private fun renderBubble(phase: Phase) {
-        if (phase == Phase.IDLE) {
+        if (phase == Phase.IDLE || inPlato) {
             removeBubble()
-            removeCaption()
+            if (phase == Phase.IDLE) removeCaption()
             return
         }
         val color = phaseColor(phase).toArgb()
