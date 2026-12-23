@@ -12,7 +12,7 @@ data class LogLine(val who: Who, val text: String, val open: Boolean = false)
 
 /** What the session is doing right now. Written by the services, read by the screen and the bubble. */
 object SessionState {
-    private const val MAX_LINES = 60
+    private const val MAX_LINES = 150
 
     val phase = MutableStateFlow(Phase.IDLE)
     val log = MutableStateFlow<List<LogLine>>(emptyList())

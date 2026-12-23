@@ -1,6 +1,8 @@
 package com.yumelabs.saathi
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -418,6 +420,7 @@ private fun SessionCard(
 
 @Composable
 private fun LogCard(log: List<LogLine>) {
+    val context = LocalContext.current
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
@@ -444,6 +447,12 @@ private fun LogCard(log: List<LogLine>) {
                     Text(line.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
                 }
             }
+            // The whole log, not only the lines shown, so a session that went wrong can be passed on.
+            TextButton(onClick = {
+                val text = log.joinToString("\n") { "${it.who.name}: ${it.text}" }
+                context.getSystemService(ClipboardManager::class.java)
+                    ?.setPrimaryClip(ClipData.newPlainText("Saathi log", text))
+            }) { Text("Copy log") }
         }
     }
 }

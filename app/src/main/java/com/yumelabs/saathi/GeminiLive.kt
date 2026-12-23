@@ -54,6 +54,9 @@ class GeminiLive(
     /** True when the connection was made with the bare setup, which limits how long it lasts. */
     @Volatile private var trimmed = false
 
+    /** True when the model would not accept actions it has to wait on. */
+    @Volatile private var notWaiting = false
+
     fun connect() = open(attempt = 0)
 
     private fun open(attempt: Int) {
@@ -94,10 +97,11 @@ class GeminiLive(
     }
 
     /**
-     * The setup asks for two optional things: a transcript of what the user says, and trimming
-     * of old context, without which a session that includes the screen ends after two minutes.
-     * If Gemini closes the connection before it is ready, the setup is sent again without the
-     * transcript, and a last time with only the fields every Live model accepts.
+     * The setup asks for three optional things: a transcript of what the user says, actions the
+     * model waits on, and trimming of old context, without which a session that includes the
+     * screen ends after two minutes. If Gemini closes the connection before it is ready, the
+     * setup is sent again with one fewer of them each time, in that order, down to only the
+     * fields every Live model accepts.
      */
     private fun ended(webSocket: WebSocket, reason: String, attempt: Int, opened: Boolean) {
         if (webSocket !== socket || finished) return
@@ -139,12 +143,13 @@ class GeminiLive(
             .put("model", modelPath)
             .put("generationConfig", JSONObject().put("responseModalities", JSONArray().put("AUDIO")))
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", Tools.SYSTEM_PROMPT))))
-            .put("tools", JSONArray().put(JSONObject().put("functionDeclarations", Tools.declarations())))
+            .put("tools", JSONArray().put(JSONObject().put("functionDeclarations", Tools.declarations(waitForResult = attempt < 2))))
             .put("outputAudioTranscription", JSONObject())
         if (attempt == 0) setup.put("inputAudioTranscription", JSONObject())
         if (attempt < LAST_ATTEMPT) {
             setup.put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
         }
+        notWaiting = attempt >= 2
         trimmed = attempt == LAST_ATTEMPT
         return JSONObject().put("setup", setup)
     }
@@ -159,6 +164,9 @@ class GeminiLive(
         if (json.has("setupComplete")) {
             ready = true
             listener.onReady()
+            if (notWaiting) {
+                listener.onNotice("This model does not wait for each action to finish, so longer tasks may stop part way.")
+            }
             if (trimmed) {
                 listener.onNotice("This model turned down the long-session setting, so it may stop after about two minutes.")
             }
@@ -261,7 +269,7 @@ class GeminiLive(
 
     companion object {
         private const val MAX_QUEUED_BYTES = 1_500_000L
-        private const val LAST_ATTEMPT = 2
+        private const val LAST_ATTEMPT = 3
 
         /** Asks Google which models this key can use for a live session. Also proves the key works. */
         suspend fun listLiveModels(apiKey: String): Result<List<String>> = withContext(Dispatchers.IO) {
