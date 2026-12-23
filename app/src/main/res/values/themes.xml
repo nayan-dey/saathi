@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- The real look lives in Compose. This XML theme only covers the moment before Compose draws. -->
-    <style name="Theme.Saathi" parent="android:Theme.Material.NoActionBar">
+    <style name="Theme.Plato" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/window_background</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>

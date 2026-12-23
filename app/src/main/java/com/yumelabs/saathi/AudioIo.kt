@@ -19,7 +19,7 @@ import kotlin.concurrent.thread
 
 /**
  * Microphone in (16 kHz mono PCM, in 100 ms pieces) and speaker out (24 kHz mono PCM).
- * The phone is put in "call" audio mode so its echo canceller keeps Saathi's own voice
+ * The phone is put in "call" audio mode so its echo canceller keeps Plato's own voice
  * out of the microphone.
  */
 class AudioIo(context: Context) {
@@ -144,7 +144,7 @@ class AudioIo(context: Context) {
         if (running && pcm.isNotEmpty()) queue.offer(pcm)
     }
 
-    /** The user started talking over Saathi: drop everything that has not been played yet. */
+    /** The user started talking over Plato: drop everything that has not been played yet. */
     fun interrupt() {
         epoch.incrementAndGet()
         queue.clear()

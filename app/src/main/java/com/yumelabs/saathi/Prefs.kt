@@ -10,7 +10,7 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** The two things the user sets: the Gemini API key and which model to talk to. */
+/** What the user sets: the Gemini API key, which model to talk to, and whether captions show. */
 class Prefs(context: Context) {
     private val store = context.applicationContext.getSharedPreferences("saathi", Context.MODE_PRIVATE)
 
@@ -31,8 +31,16 @@ class Prefs(context: Context) {
             store.edit().putString(KEY_MODEL, value.trim()).apply()
         }
 
+    /** Whether the strip of live text is drawn over other apps during a session. */
+    var captions: Boolean
+        get() = store.getBoolean(KEY_CAPTIONS, true)
+        set(value) {
+            store.edit().putBoolean(KEY_CAPTIONS, value).apply()
+        }
+
     companion object {
         const val DEFAULT_MODEL = "gemini-4-live"
+        private const val KEY_CAPTIONS = "captions"
         private const val KEY_API = "api_key"
         private const val KEY_MODEL = "model"
     }

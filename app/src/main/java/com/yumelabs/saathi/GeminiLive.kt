@@ -54,6 +54,9 @@ class GeminiLive(
     /** True when the connection was made with the bare setup, which limits how long it lasts. */
     @Volatile private var trimmed = false
 
+    /** True when the model would not accept the request for a transcript of the user's speech. */
+    @Volatile private var deaf = false
+
     /** True when the model would not accept actions it has to wait on. */
     @Volatile private var notWaiting = false
 
@@ -149,6 +152,7 @@ class GeminiLive(
         if (attempt < LAST_ATTEMPT) {
             setup.put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
         }
+        deaf = attempt >= 1
         notWaiting = attempt >= 2
         trimmed = attempt == LAST_ATTEMPT
         return JSONObject().put("setup", setup)
@@ -164,6 +168,9 @@ class GeminiLive(
         if (json.has("setupComplete")) {
             ready = true
             listener.onReady()
+            if (deaf) {
+                listener.onNotice("This model does not send back what it heard, so your own words will not be shown.")
+            }
             if (notWaiting) {
                 listener.onNotice("This model does not wait for each action to finish, so longer tasks may stop part way.")
             }
