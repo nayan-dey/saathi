@@ -5,7 +5,7 @@ import kotlinx.coroutines.flow.update
 
 enum class Phase { IDLE, CONNECTING, LISTENING, SPEAKING, ACTING }
 
-enum class Who { YOU, SAATHI, ACTION, INFO }
+enum class Who { YOU, PLATO, ACTION, INFO }
 
 /** One line of the on-screen log. [open] means speech is still arriving for this line. */
 data class LogLine(val who: Who, val text: String, val open: Boolean = false)

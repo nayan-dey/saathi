@@ -47,7 +47,7 @@ jobs:
       - name: Collect files
         run: |
           mkdir -p out
-          cp app/build/outputs/apk/debug/app-debug.apk out/saathi.apk
+          cp app/build/outputs/apk/debug/app-debug.apk out/plato.apk
 
       # Published straight from this job. Passing the APK between jobs would need Actions
       # artifact storage, which is full on this account; release files do not count towards it.
@@ -65,5 +65,5 @@ jobs:
             echo "Signed with the preview key in the repo. Installs over the previous test build."
           } > notes.md
           gh release delete preview --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes >/dev/null 2>&1 || true
-          gh release create preview out/saathi.apk --repo "$GITHUB_REPOSITORY" \
-            --title "Saathi preview" --notes-file notes.md --prerelease --target "$GITHUB_SHA"
+          gh release create preview out/plato.apk --repo "$GITHUB_REPOSITORY" \
+            --title "Plato preview" --notes-file notes.md --prerelease --target "$GITHUB_SHA"

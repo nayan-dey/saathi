@@ -48,6 +48,9 @@ class SessionService : Service(), GeminiLive.Listener {
 
     @Volatile private var live: GeminiLive? = null
     @Volatile private var audio: AudioIo? = null
+
+    /** A request typed before the session existed. Sent as soon as Gemini has seen the screen. */
+    @Volatile private var firstRequest: String? = null
     private var lastFrameHash = 0
     private var lastFrameAt = 0L
 
@@ -77,7 +80,13 @@ class SessionService : Service(), GeminiLive.Listener {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (begun.compareAndSet(false, true)) begin()
+        val typed = intent?.getStringExtra(EXTRA_REQUEST)?.trim().orEmpty()
+        if (begun.compareAndSet(false, true)) {
+            firstRequest = typed.ifEmpty { null }
+            begin()
+        } else if (typed.isNotEmpty()) {
+            sendText(typed)
+        }
         return START_NOT_STICKY
     }
 
@@ -87,9 +96,9 @@ class SessionService : Service(), GeminiLive.Listener {
         when {
             apiKey.isBlank() -> return end("Add your Gemini API key first.")
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ->
-                return end("Saathi needs the microphone permission.")
+                return end("Plato needs the microphone permission.")
             ControlService.instance == null ->
-                return end("Turn on \"Saathi phone control\" in Accessibility settings first.")
+                return end("Turn on \"Plato phone control\" in Accessibility settings first.")
         }
         SessionState.startFresh()
         SessionState.phase.value = Phase.CONNECTING
@@ -118,12 +127,17 @@ class SessionService : Service(), GeminiLive.Listener {
                 return@launch
             }
             SessionState.phase.value = Phase.LISTENING
-            SessionState.line(Who.INFO, "Connected. Say what you want done.")
+            SessionState.line(Who.INFO, if (firstRequest == null) "Connected. Say what you want done." else "Connected.")
 
             launch {
+                pushFrame(force = true)
+                firstRequest?.let { request ->
+                    firstRequest = null
+                    sendText(request)
+                }
                 while (isActive) {
-                    pushFrame(force = false)
                     delay(FRAME_PAUSE_MS)
+                    pushFrame(force = false)
                 }
             }
             launch {
@@ -140,7 +154,7 @@ class SessionService : Service(), GeminiLive.Listener {
     }
 
     override fun onInterrupted() {
-        // Shown in the log because a noise that cuts Saathi off mid-task looks like it giving up.
+        // Shown in the log because a noise that cuts Plato off mid-task looks like it giving up.
         if (SessionState.phase.value != Phase.LISTENING) SessionState.line(Who.INFO, "Heard something and paused.")
         audio?.interrupt()
         SessionState.endTurn()
@@ -154,7 +168,7 @@ class SessionService : Service(), GeminiLive.Listener {
 
     override fun onHeard(text: String) = SessionState.speech(Who.YOU, text)
 
-    override fun onSaid(text: String) = SessionState.speech(Who.SAATHI, text)
+    override fun onSaid(text: String) = SessionState.speech(Who.PLATO, text)
 
     override fun onToolCall(id: String, name: String, args: JSONObject) {
         pendingTools.incrementAndGet()
@@ -406,6 +420,7 @@ class SessionService : Service(), GeminiLive.Listener {
 
     companion object {
         private const val ACTION_STOP = "com.yumelabs.saathi.STOP"
+        private const val EXTRA_REQUEST = "request"
         private const val CHANNEL_ID = "session"
         private const val NOTIFICATION_ID = 1
         private const val FRAME_PAUSE_MS = 250L // on top of the one second Android enforces between screenshots
@@ -418,8 +433,11 @@ class SessionService : Service(), GeminiLive.Listener {
         var instance: SessionService? = null
             private set
 
-        fun start(context: Context) {
-            context.startForegroundService(Intent(context, SessionService::class.java))
+        /** Starts a session. [firstRequest] is a typed request to act on straight away, if any. */
+        fun start(context: Context, firstRequest: String? = null) {
+            val intent = Intent(context, SessionService::class.java)
+            if (!firstRequest.isNullOrBlank()) intent.putExtra(EXTRA_REQUEST, firstRequest)
+            context.startForegroundService(intent)
         }
 
         fun stop() {

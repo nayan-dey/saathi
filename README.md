@@ -1,9 +1,9 @@
-# Saathi
+# Plato
 
 A voice assistant for Android that sees the screen and operates the phone for you. No root.
 You talk, it taps, swipes, types and opens apps. The model behind it is Google Gemini Live, on your own API key.
 
-"Saathi" and `com.yumelabs.saathi` are working names.
+The app is called Plato. Its Android package id is still `com.yumelabs.saathi`, the name it started with, so that updates install over the copy already on the phone.
 
 ## How it works
 
@@ -23,10 +23,10 @@ Positions are 0 to 1000 across the screen, so they do not depend on the phone's 
 
 ## Install on a phone
 
-1. Download `saathi.apk` from the [preview release](../../releases/tag/preview) and install it.
-2. Open Saathi and paste a Gemini API key from [Google AI Studio](https://aistudio.google.com). The default model, `gemini-4-live`, works on a free key. If a session will not start, tap **Check key and find models** and pick one from the list.
+1. Download `plato.apk` from the [preview release](../../releases/tag/preview) and install it.
+2. Open Plato and paste a Gemini API key from [Google AI Studio](https://aistudio.google.com). The default model, `gemini-4-live`, works on a free key. If a session will not start, tap **Check key and find models** and pick one from the list.
 3. Allow the microphone.
-4. Turn on **Saathi phone control** in Settings, Accessibility, Installed apps. On Android 13 and later a sideloaded app's switch is greyed out at first: open the app's App info, tap the three dots, choose **Allow restricted settings**, then try again.
+4. Turn on **Plato phone control** in Settings, Accessibility, Installed apps. On Android 13 and later a sideloaded app's switch is greyed out at first: open the app's App info, tap the three dots, choose **Allow restricted settings**, then try again.
 5. Tap **Start** and say what you want.
 
 Stop a session with the round button on the right edge of the screen, the notification, or the app.

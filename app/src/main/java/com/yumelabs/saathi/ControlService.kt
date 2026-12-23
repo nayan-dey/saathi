@@ -9,27 +9,36 @@ import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.view.Display
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ViewConfiguration
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.widget.ImageView
+import android.widget.TextView
+import androidx.compose.ui.graphics.toArgb
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -42,7 +51,7 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * The accessibility service: Saathi's eyes and hands. It takes pictures of the screen, reads
+ * The accessibility service: Plato's eyes and hands. It takes pictures of the screen, reads
  * what is on it, and performs taps, swipes, typing and system keys. It does nothing by itself;
  * [SessionService] calls it while a session is running.
  */
@@ -53,6 +62,8 @@ class ControlService : AccessibilityService() {
     private val shotMutex = Mutex()
     private var lastShotAt = 0L
     private var bubbleJob: Job? = null
+    private var captionJob: Job? = null
+    private var caption: TextView? = null
     private var bubble: ImageView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
 
@@ -62,6 +73,20 @@ class ControlService : AccessibilityService() {
         SessionState.controlConnected.value = true
         bubbleJob?.cancel()
         bubbleJob = scope.launch { SessionState.phase.collect { renderBubble(it) } }
+        captionJob?.cancel()
+        captionJob = scope.launch {
+            // Each new or growing line is shown, then cleared once nothing has changed for a while.
+            SessionState.log.collectLatest { lines ->
+                val line = lines.lastOrNull()
+                if (line == null || SessionState.phase.value == Phase.IDLE || !Prefs(this@ControlService).captions) {
+                    removeCaption()
+                } else {
+                    showCaption(line)
+                    delay(CAPTION_STAYS_MS)
+                    removeCaption()
+                }
+            }
+        }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -79,7 +104,10 @@ class ControlService : AccessibilityService() {
     private fun disconnect() {
         bubbleJob?.cancel()
         bubbleJob = null
+        captionJob?.cancel()
+        captionJob = null
         removeBubble()
+        removeCaption()
         if (instance === this) instance = null
         SessionState.controlConnected.value = false
     }
@@ -463,14 +491,10 @@ class ControlService : AccessibilityService() {
     private fun renderBubble(phase: Phase) {
         if (phase == Phase.IDLE) {
             removeBubble()
+            removeCaption()
             return
         }
-        val color = when (phase) {
-            Phase.SPEAKING -> 0xFF00A86B.toInt()
-            Phase.ACTING -> 0xFFF57C00.toInt()
-            Phase.CONNECTING -> 0xFF6B7280.toInt()
-            else -> 0xFF1B4DFF.toInt()
-        }
+        val color = phaseColor(phase).toArgb()
         val view = bubble ?: addBubble() ?: return
         (view.background as? GradientDrawable)?.setColor(color)
     }
@@ -489,7 +513,7 @@ class ControlService : AccessibilityService() {
             contentDescription = getString(R.string.bubble_stop)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(0xFF1B4DFF.toInt())
+                setColor(phaseColor(Phase.LISTENING).toArgb())
                 setStroke((1.5f * density).roundToInt(), 0xCCFFFFFF.toInt())
             }
             elevation = 6 * density
@@ -547,6 +571,75 @@ class ControlService : AccessibilityService() {
         }
     }
 
+    // ---- The strip of live text ----
+
+    /**
+     * Shows one line of the conversation over whatever app is open: the user's words as they are
+     * recognised, Plato's reply, or the action being taken. Touches pass straight through it.
+     */
+    private fun showCaption(line: LogLine) {
+        val (label, color) = when (line.who) {
+            Who.YOU -> "You" to 0xFF9AA8FF.toInt()
+            Who.PLATO -> "Plato" to 0xFF4FD6A3.toInt()
+            Who.ACTION -> "Doing" to 0xFFF7B155.toInt()
+            Who.INFO -> "Note" to 0xFFB5BAC6.toInt()
+        }
+        // The end of a long sentence is the part still being spoken, so that is what stays visible.
+        val body = if (line.text.length > CAPTION_CHARS) "…" + line.text.takeLast(CAPTION_CHARS) else line.text
+        val text = SpannableString("$label  $body").apply {
+            setSpan(StyleSpan(Typeface.BOLD), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(ForegroundColorSpan(color), 0, label.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val view = caption ?: addCaption() ?: return
+        view.text = text
+    }
+
+    private fun addCaption(): TextView? {
+        val windowManager = getSystemService(WindowManager::class.java)
+        val density = resources.displayMetrics.density
+        val metrics = windowManager.maximumWindowMetrics
+        val statusBar = metrics.windowInsets.getInsets(WindowInsets.Type.statusBars()).top
+
+        val view = TextView(this).apply {
+            setTextColor(0xFFF2F3F6.toInt())
+            textSize = 14f
+            maxLines = 3
+            maxWidth = (metrics.bounds.width() * 0.86f).roundToInt()
+            setLineSpacing(0f, 1.1f)
+            val sideways = (16 * density).roundToInt()
+            val upDown = (10 * density).roundToInt()
+            setPadding(sideways, upDown, sideways, upDown)
+            background = GradientDrawable().apply {
+                cornerRadius = 20 * density
+                setColor(0xEB14161B.toInt())
+                setStroke(density.roundToInt().coerceAtLeast(1), 0x33FFFFFF)
+            }
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = statusBar + (8 * density).roundToInt()
+        }
+        return try {
+            windowManager.addView(view, params)
+            caption = view
+            view
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun removeCaption() {
+        val view = caption ?: return
+        caption = null
+        runCatching { getSystemService(WindowManager::class.java).removeView(view) }
+    }
+
     private fun removeBubble() {
         val view = bubble ?: return
         bubble = null
@@ -561,5 +654,7 @@ class ControlService : AccessibilityService() {
             private set
 
         private const val MIN_SHOT_GAP_MS = 1_050L
+        private const val CAPTION_STAYS_MS = 4_500L
+        private const val CAPTION_CHARS = 150
     }
 }
