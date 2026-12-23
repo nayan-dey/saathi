@@ -245,7 +245,8 @@ private fun HomeScreen(
                                     modelNote = if (found.isEmpty()) {
                                         "Your key works, but it has no live voice models."
                                     } else {
-                                        "Your key works. Tap a model to use it."
+                                        "Your key works. Tap a model to use it. " +
+                                            "${Prefs.DEFAULT_MODEL} is the usual choice on a free key."
                                     }
                                 },
                                 onFailure = { modelNote = "Could not check: ${it.message}" },

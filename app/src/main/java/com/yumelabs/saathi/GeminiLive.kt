@@ -34,6 +34,9 @@ class GeminiLive(
         fun onSaid(text: String)
         fun onToolCall(id: String, name: String, args: JSONObject)
         fun onToolCancelled(ids: List<String>)
+
+        /** Something the user should know that does not end the session. */
+        fun onNotice(text: String)
         fun onClosed(reason: String)
     }
 
@@ -48,15 +51,21 @@ class GeminiLive(
     @Volatile private var ready = false
     @Volatile private var finished = false
 
-    fun connect() = open(fullSetup = true)
+    /** True when the connection was made with the bare setup, which limits how long it lasts. */
+    @Volatile private var trimmed = false
 
-    private fun open(fullSetup: Boolean) {
+    fun connect() = open(attempt = 0)
+
+    private fun open(attempt: Int) {
         val url = "wss://generativelanguage.googleapis.com/ws/" +
             "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=" +
             URLEncoder.encode(apiKey, "UTF-8")
         socket = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+            private var opened = false
+
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                webSocket.send(setupMessage(fullSetup).toString())
+                opened = true
+                webSocket.send(setupMessage(attempt).toString())
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) = handle(text)
@@ -65,11 +74,11 @@ class GeminiLive(
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 webSocket.close(1000, null)
-                ended(webSocket, reason.ifBlank { "Gemini closed the connection (code $code)." }, fullSetup)
+                ended(webSocket, reason.ifBlank { "Gemini closed the connection (code $code)." }, attempt, opened)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                ended(webSocket, reason.ifBlank { "Gemini closed the connection (code $code)." }, fullSetup)
+                ended(webSocket, reason.ifBlank { "Gemini closed the connection (code $code)." }, attempt, opened)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -78,38 +87,65 @@ class GeminiLive(
                 } else {
                     "Could not reach Gemini: ${t.message ?: t.javaClass.simpleName}"
                 }
-                ended(webSocket, reason, fullSetup)
+                // A connection that never opened was not turned down over the setup, so no retry.
+                ended(webSocket, reason, attempt, opened = false)
             }
         })
     }
 
     /**
-     * The optional setup fields (transcripts of the user, trimming old context so long sessions
-     * keep going) are sent first. If Gemini ends the connection before it is ready, one more
-     * attempt is made with only the fields every Live model accepts.
+     * The setup asks for two optional things: a transcript of what the user says, and trimming
+     * of old context, without which a session that includes the screen ends after two minutes.
+     * If Gemini closes the connection before it is ready, the setup is sent again without the
+     * transcript, and a last time with only the fields every Live model accepts.
      */
-    private fun ended(webSocket: WebSocket, reason: String, fullSetup: Boolean) {
+    private fun ended(webSocket: WebSocket, reason: String, attempt: Int, opened: Boolean) {
         if (webSocket !== socket || finished) return
-        if (!ready && fullSetup) {
-            open(fullSetup = false)
+        if (!ready && opened && attempt < LAST_ATTEMPT && !isAccountProblem(reason)) {
+            open(attempt + 1)
             return
         }
         finished = true
         ready = false
-        listener.onClosed(reason)
+        listener.onClosed(explain(reason))
     }
 
-    private fun setupMessage(fullSetup: Boolean): JSONObject {
+    private fun isAccountProblem(reason: String): Boolean {
+        val text = reason.lowercase()
+        return listOf("api key", "api_key", "unauthenticated", "permission", "quota", "exhausted", "billing", "not found")
+            .any { it in text }
+    }
+
+    /** Puts a plain sentence in front of Google's own wording for the common failures. */
+    private fun explain(reason: String): String {
+        if (reason.startsWith("Could not reach")) return reason // no network: nothing to do with the key
+        val text = reason.lowercase()
+        val hint = when {
+            "api key" in text || "api_key" in text || "unauthenticated" in text || "http 401" in text ||
+                "http 403" in text || "permission" in text ->
+                "Google did not accept the API key. Check it in step 1."
+            "quota" in text || "exhausted" in text || "http 429" in text ->
+                "The free allowance for this model is used up for now. Wait a minute, or pick another model."
+            "not found" in text || "not supported" in text || "http 404" in text ->
+                "This key cannot use the model ${modelPath.removePrefix("models/")}. " +
+                    "Tap \"Check key and find models\" and pick one from the list."
+            else -> return reason
+        }
+        return "$hint ($reason)"
+    }
+
+    private fun setupMessage(attempt: Int): JSONObject {
         val setup = JSONObject()
             .put("model", modelPath)
             .put("generationConfig", JSONObject().put("responseModalities", JSONArray().put("AUDIO")))
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", Tools.SYSTEM_PROMPT))))
             .put("tools", JSONArray().put(JSONObject().put("functionDeclarations", Tools.declarations())))
             .put("outputAudioTranscription", JSONObject())
-        if (fullSetup) {
-            setup.put("inputAudioTranscription", JSONObject())
+        if (attempt == 0) setup.put("inputAudioTranscription", JSONObject())
+        if (attempt < LAST_ATTEMPT) {
             setup.put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
         }
+        trimmed = attempt == LAST_ATTEMPT
         return JSONObject().put("setup", setup)
     }
 
@@ -123,7 +159,21 @@ class GeminiLive(
         if (json.has("setupComplete")) {
             ready = true
             listener.onReady()
+            if (trimmed) {
+                listener.onNotice("This model turned down the long-session setting, so it may stop after about two minutes.")
+            }
             return
+        }
+        json.optJSONObject("error")?.let { error ->
+            val detail = listOf(error.optString("status"), error.optString("message")).filter { it.isNotBlank() }
+            finished = true
+            ready = false
+            socket?.close(1000, null)
+            listener.onClosed(explain(detail.joinToString(": ").ifBlank { "Gemini reported an error." }))
+            return
+        }
+        if (json.has("goAway")) {
+            listener.onNotice("Gemini is about to close this connection. Start a new session to carry on.")
         }
         json.optJSONObject("toolCall")?.optJSONArray("functionCalls")?.let { calls ->
             for (i in 0 until calls.length()) {
@@ -184,12 +234,21 @@ class GeminiLive(
         send(JSONObject().put("toolResponse", JSONObject().put("functionResponses", JSONArray().put(item))))
     }
 
+    /**
+     * A typed instruction. gemini-4-live takes it as a finished user turn; the newer Live models
+     * take text on the same stream as the microphone.
+     */
     fun sendText(text: String) {
-        send(JSONObject().put("clientContent", JSONObject()
-            .put("turns", JSONArray().put(JSONObject()
-                .put("role", "user")
-                .put("parts", JSONArray().put(JSONObject().put("text", text.take(4000))))))
-            .put("turnComplete", true)))
+        val clean = text.take(4000)
+        if ("gemini-4-live" in modelPath) {
+            send(JSONObject().put("clientContent", JSONObject()
+                .put("turns", JSONArray().put(JSONObject()
+                    .put("role", "user")
+                    .put("parts", JSONArray().put(JSONObject().put("text", clean)))))
+                .put("turnComplete", true)))
+        } else {
+            send(JSONObject().put("realtimeInput", JSONObject().put("text", clean)))
+        }
     }
 
     fun close() {
@@ -202,6 +261,7 @@ class GeminiLive(
 
     companion object {
         private const val MAX_QUEUED_BYTES = 1_500_000L
+        private const val LAST_ATTEMPT = 2
 
         /** Asks Google which models this key can use for a live session. Also proves the key works. */
         suspend fun listLiveModels(apiKey: String): Result<List<String>> = withContext(Dispatchers.IO) {
@@ -229,6 +289,9 @@ class GeminiLive(
                         val live = (0 until methods.length()).any { methods.optString(it) == "bidiGenerateContent" }
                         if (live) model.optString("name").removePrefix("models/").takeIf { it.isNotBlank() } else null
                     }
+                        // Live models that only translate or transcribe cannot hold a conversation.
+                        .filterNot { "translate" in it || "transcribe" in it }
+                        .sortedByDescending { it == Prefs.DEFAULT_MODEL }
                 }
             }
         }
