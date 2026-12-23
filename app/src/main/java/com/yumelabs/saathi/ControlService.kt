@@ -78,7 +78,9 @@ class ControlService : AccessibilityService() {
             // Each new or growing line is shown, then cleared once nothing has changed for a while.
             SessionState.log.collectLatest { lines ->
                 val line = lines.lastOrNull()
-                if (line == null || SessionState.phase.value == Phase.IDLE || !Prefs(this@ControlService).captions) {
+                // Inside Plato itself the same words are already on screen as the conversation.
+                val inPlato = foregroundPackage() == packageName
+                if (line == null || inPlato || SessionState.phase.value == Phase.IDLE || !Prefs(this@ControlService).captions) {
                     removeCaption()
                 } else {
                     showCaption(line)

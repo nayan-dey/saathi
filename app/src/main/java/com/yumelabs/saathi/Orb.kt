@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,20 +51,8 @@ fun Orb(
         targetValue = if (active || enabled) phaseColor(phase) else resting,
         label = "orb colour",
     )
-    val motion = rememberInfiniteTransition(label = "orb")
-    val ringTime = if (phase == Phase.SPEAKING) 1100 else 2400
-    val ring by motion.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(ringTime, easing = LinearEasing), RepeatMode.Restart),
-        label = "ring",
-    )
-    val turn by motion.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(1300, easing = LinearEasing), RepeatMode.Restart),
-        label = "turn",
-    )
+    // Nothing moves, and nothing is redrawn, while no session is running.
+    val motion = if (active) rememberOrbMotion(fast = phase == Phase.SPEAKING) else null
 
     Box(contentAlignment = Alignment.Center, modifier = modifier.size(diameter)) {
         Canvas(Modifier.fillMaxSize()) {
@@ -77,7 +66,7 @@ fun Orb(
                     drawCircle(color.copy(alpha = 0.13f), radius = track)
                     drawArc(
                         color = color,
-                        startAngle = turn,
+                        startAngle = motion?.turn?.value ?: 0f,
                         sweepAngle = 80f,
                         useCenter = false,
                         topLeft = Offset(center.x - track, center.y - track),
@@ -89,7 +78,7 @@ fun Orb(
                 Phase.LISTENING, Phase.SPEAKING -> {
                     // Two rings half a cycle apart, each fading as it spreads.
                     for (index in 0..1) {
-                        val progress = (ring + index * 0.5f) % 1f
+                        val progress = ((motion?.ring?.value ?: 0f) + index * 0.5f) % 1f
                         drawCircle(
                             color = color.copy(alpha = 0.30f * (1f - progress)),
                             radius = core + (edge - core) * progress,
@@ -121,4 +110,25 @@ fun Orb(
             )
         }
     }
+}
+
+/** The two endlessly repeating movements: [ring] runs 0 to 1, [turn] runs 0 to 360 degrees. */
+private class OrbMotion(val ring: State<Float>, val turn: State<Float>)
+
+@Composable
+private fun rememberOrbMotion(fast: Boolean): OrbMotion {
+    val motion = rememberInfiniteTransition(label = "orb")
+    val ring = motion.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(if (fast) 1100 else 2400, easing = LinearEasing), RepeatMode.Restart),
+        label = "ring",
+    )
+    val turn = motion.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1300, easing = LinearEasing), RepeatMode.Restart),
+        label = "turn",
+    )
+    return OrbMotion(ring, turn)
 }
