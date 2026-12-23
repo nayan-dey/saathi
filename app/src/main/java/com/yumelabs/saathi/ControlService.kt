@@ -2,6 +2,7 @@ package com.yumelabs.saathi
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.accessibilityservice.InputMethod
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Bitmap
@@ -9,15 +10,19 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.text.InputType
 import android.view.Display
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.EditorInfo
 import android.widget.ImageView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -232,23 +237,84 @@ class ControlService : AccessibilityService() {
         if (!accepted && continuation.isActive) continuation.resume(false)
     }
 
-    /** Returns null when the text went in, otherwise a sentence saying why not. */
+    /**
+     * Returns null when the text went in, otherwise a sentence saying why not.
+     * Adding text goes through the keyboard channel where Android offers one (13 and later), so
+     * it lands at the cursor exactly as typing would. Replacing sets the field's whole text.
+     */
     fun typeText(text: String, replace: Boolean): String? {
         val field = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-            ?: return "No text field has the cursor. Tap the field first."
-        if (!field.isEditable) return "The focused item is not a text field. Tap the field first."
-        if (field.isPassword) return "This is a password field. Ask the user to type it themselves."
-        val existing = if (replace || field.isShowingHintText) "" else field.text?.toString().orEmpty()
-        val arguments = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, existing + text)
+        val keyboard = keyboard()
+        if (field?.isPassword == true || (field != null && isSecret(field.inputType)) ||
+            isSecret(keyboard?.currentInputEditorInfo?.inputType ?: 0)
+        ) {
+            return "This is a password field. Ask the user to type it themselves."
         }
-        return if (field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)) null
-        else "The app did not accept the text."
+        val connection = keyboard?.currentInputConnection
+
+        if (replace && field != null && field.isEditable && setText(field, text)) return null
+        if (connection != null) {
+            if (replace) connection.performContextMenuAction(android.R.id.selectAll)
+            connection.commitText(text, 1, null)
+            return null
+        }
+        if (field == null) return "No text field has the cursor. Tap the field first."
+        if (!field.isEditable) return "The focused item is not a text field. Tap the field first."
+        val existing = if (replace || field.isShowingHintText) "" else field.text?.toString().orEmpty()
+        return if (setText(field, existing + text)) null else "The app did not accept the text."
     }
 
+    private fun setText(field: AccessibilityNodeInfo, text: String): Boolean {
+        val arguments = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        return field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
+    }
+
+    /** The channel a keyboard uses to talk to the focused field, or null when nothing is being edited. */
+    private fun keyboard(): InputMethod? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+        val method = try {
+            inputMethod
+        } catch (_: Exception) {
+            null
+        }
+        return method?.takeIf { it.currentInputStarted }
+    }
+
+    /** Password fields of every kind: hidden, shown, on a web page, or a numeric PIN. */
+    private fun isSecret(inputType: Int): Boolean {
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        return when (inputType and InputType.TYPE_MASK_CLASS) {
+            InputType.TYPE_CLASS_TEXT ->
+                variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+            InputType.TYPE_CLASS_NUMBER -> variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            else -> false
+        }
+    }
+
+    /** The keyboard's enter key: search, send, go, next, or a new line, whichever the field uses. */
     fun pressEnter(): Boolean {
-        val field = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
-        return field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        val field = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (field != null && field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
+            return true
+        }
+        val keyboard = keyboard() ?: return false
+        val connection = keyboard.currentInputConnection ?: return false
+        val options = keyboard.currentInputEditorInfo?.imeOptions ?: 0
+        val action = options and EditorInfo.IME_MASK_ACTION
+        if (options and EditorInfo.IME_FLAG_NO_ENTER_ACTION == 0 &&
+            action in EditorInfo.IME_ACTION_GO..EditorInfo.IME_ACTION_PREVIOUS
+        ) {
+            connection.performEditorAction(action)
+            return true
+        }
+        val now = SystemClock.uptimeMillis()
+        connection.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, 0))
+        connection.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER, 0))
+        return true
     }
 
     fun pressKey(key: String): Boolean = when (key) {
@@ -269,16 +335,44 @@ class ControlService : AccessibilityService() {
             .sortedBy { it.first.lowercase() }
     }
 
+    /** Apps matching [query], best match first. An empty query gives every app. */
+    fun findApps(query: String): List<Pair<String, String>> {
+        val apps = launchableApps()
+        if (query.isBlank()) return apps
+        return apps.map { it to matchScore(it.first, it.second, query) }
+            .filter { it.second > 0 }
+            .sortedWith(compareByDescending<Pair<Pair<String, String>, Int>> { it.second }.thenBy { it.first.first.length })
+            .map { it.first }
+    }
+
+    /**
+     * How well an app fits what was asked for, 0 meaning not at all. Spoken names arrive in many
+     * shapes ("whats app", "the YouTube app", "com.whatsapp"), so spaces and punctuation are
+     * ignored and the package name is checked as well as the name under the icon.
+     */
+    private fun matchScore(label: String, packageName: String, wanted: String): Int {
+        val query = wanted.trim().lowercase().removePrefix("the ").removeSuffix(" app").trim()
+        if (query.isEmpty()) return 0
+        val name = label.lowercase()
+        val pkg = packageName.lowercase()
+        val squashedQuery = query.filter { it.isLetterOrDigit() }
+        val squashedName = name.filter { it.isLetterOrDigit() }
+        return when {
+            name == query || pkg == query -> 100
+            squashedQuery.isEmpty() -> 0
+            squashedName == squashedQuery -> 95
+            name.startsWith(query) -> 85
+            name.contains(query) -> 75
+            squashedName.contains(squashedQuery) -> 65
+            pkg.substringAfterLast('.') == squashedQuery -> 60
+            pkg.filter { it.isLetterOrDigit() }.contains(squashedQuery) -> 45
+            else -> 0
+        }
+    }
+
     /** Opens the best match for [name]. Returns the name of the app opened, or null. */
     fun openApp(name: String): String? {
-        val wanted = name.trim()
-        if (wanted.isEmpty()) return null
-        val apps = launchableApps()
-        val match = apps.firstOrNull { it.second.equals(wanted, ignoreCase = true) }
-            ?: apps.firstOrNull { it.first.equals(wanted, ignoreCase = true) }
-            ?: apps.firstOrNull { it.first.startsWith(wanted, ignoreCase = true) }
-            ?: apps.firstOrNull { it.first.contains(wanted, ignoreCase = true) }
-            ?: return null
+        val match = findApps(name).firstOrNull()?.takeIf { name.isNotBlank() } ?: return null
         val launch = packageManager.getLaunchIntentForPackage(match.second) ?: return null
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {

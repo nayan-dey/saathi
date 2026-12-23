@@ -163,6 +163,8 @@ class SessionService : Service(), GeminiLive.Listener {
         cancelledTools.addAll(ids.filter { it.isNotEmpty() })
     }
 
+    override fun onNotice(text: String) = SessionState.line(Who.INFO, text)
+
     override fun onClosed(reason: String) = end(reason)
 
     // ---- Screen pictures ----
@@ -285,13 +287,16 @@ class SessionService : Service(), GeminiLive.Listener {
                 val wanted = args.optString("name")
                 val opened = control.openApp(wanted)
                 if (opened == null) {
-                    val word = wanted.trim().substringBefore(' ')
-                    val close = control.launchableApps().map { it.first }
-                        .filter { word.isNotEmpty() && it.contains(word, ignoreCase = true) }
-                        .take(8)
+                    // Nothing matched the whole name, so offer apps that share its first word.
+                    val firstWord = wanted.trim().substringBefore(' ')
+                    val close = if (firstWord.isEmpty()) emptyList() else control.findApps(firstWord).map { it.first }.take(8)
                     return failure(
-                        if (close.isEmpty()) "No installed app is called \"$wanted\". Use list_apps to see what is installed."
-                        else "No exact match for \"$wanted\". Similar apps: ${close.joinToString()}."
+                        if (close.isEmpty()) {
+                            "No installed app is called \"$wanted\". Some built-in apps have no icon and " +
+                                "cannot be opened this way. Use list_apps to see what is installed."
+                        } else {
+                            "Could not open \"$wanted\". Similar apps: ${close.joinToString()}."
+                        }
                     )
                 }
                 SessionState.line(Who.ACTION, "Open $opened")
@@ -300,9 +305,7 @@ class SessionService : Service(), GeminiLive.Listener {
 
             Tools.LIST_APPS -> {
                 val query = args.optString("query").trim()
-                val names = control.launchableApps().map { it.first }
-                    .filter { query.isEmpty() || it.contains(query, ignoreCase = true) }
-                    .take(60)
+                val names = control.findApps(query).map { it.first }.take(60)
                 success(if (names.isEmpty()) "No apps match." else names.joinToString())
             }
 
