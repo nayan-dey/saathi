@@ -182,8 +182,9 @@ class ControlService : AccessibilityService() {
                         if (node.isScrollable) add("scrollable")
                         if (node.isFocused) add("has cursor")
                     }
-                    lines.append("[$x,$y] $kind")
-                    if (name.isNotEmpty()) lines.append(" \"").append(name).append('"')
+                    // The name says more than the kind of view; the kind is kept only for unnamed items.
+                    lines.append("[$x,$y] ")
+                    if (name.isNotEmpty()) lines.append('"').append(name).append('"') else lines.append(kind)
                     if (traits.isNotEmpty()) lines.append(" (").append(traits.joinToString(", ")).append(')')
                     lines.append('\n')
                     count++
@@ -195,6 +196,80 @@ class ControlService : AccessibilityService() {
         visit(root, 0)
         if (count >= maxNodes) lines.append("(more items are not listed)\n")
         return lines.toString()
+    }
+
+    /** The package of the app that is in front right now, or null. */
+    fun foregroundPackage(): String? = rootInActiveWindow?.packageName?.toString()
+
+    /**
+     * Waits until the screen has stopped changing after an action: two looks in a row that read
+     * the same. With [expectedPackage] it also waits until that app is the one in front, since a
+     * newly opened app takes a moment to appear. Gives up after [maxMs], because a playing video
+     * or a ticking clock never settles.
+     */
+    suspend fun waitUntilSettled(expectedPackage: String? = null, maxMs: Long = 3_000L) {
+        val deadline = SystemClock.uptimeMillis() + maxMs
+        delay(350)
+        var last = describeScreen(maxNodes = 40)
+        while (SystemClock.uptimeMillis() < deadline) {
+            delay(250)
+            val now = describeScreen(maxNodes = 40)
+            val inFront = expectedPackage == null || foregroundPackage() == expectedPackage
+            // A screen that cannot be read yet is mid-change, however alike two failed reads look.
+            if (now == last && inFront && rootInActiveWindow != null) return
+            last = now
+        }
+    }
+
+    /**
+     * The visible item whose text or label best matches [wanted], as its place on screen and its
+     * full name. Null when nothing matches. When several match equally, the one nearest the top
+     * wins, which is the first result in a list.
+     */
+    fun findText(wanted: String): Pair<Rect, String>? {
+        val query = wanted.trim().lowercase()
+        val root = rootInActiveWindow
+        if (query.isEmpty() || root == null) return null
+        val (width, height) = screenSize()
+        val bounds = Rect()
+        var bestScore = 0
+        var best: Pair<Rect, String>? = null
+        var visited = 0
+
+        fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 40 || visited++ > 2000) return
+            if (node.isVisibleToUser && !node.isPassword) {
+                val text = node.text?.toString()?.trim().orEmpty()
+                val label = node.contentDescription?.toString()?.trim().orEmpty()
+                var score = max(textScore(text, query), textScore(label, query))
+                // What was just typed into a search box also matches. The result below it is the target.
+                if (node.isEditable) score /= 10
+                if (score > bestScore) {
+                    node.getBoundsInScreen(bounds)
+                    if (!bounds.isEmpty && bounds.centerX() in 0 until width && bounds.centerY() in 0 until height) {
+                        bestScore = score
+                        best = Rect(bounds) to text.ifEmpty { label }
+                    }
+                }
+            }
+            for (index in 0 until node.childCount) visit(node.getChild(index), depth + 1)
+        }
+
+        visit(root, 0)
+        return best
+    }
+
+    /** Exact match beats "starts with", which beats "contains". Shorter text wins within each. */
+    private fun textScore(candidate: String, query: String): Int {
+        if (candidate.isEmpty()) return 0
+        val text = candidate.lowercase()
+        val brevity = 200 - text.length.coerceAtMost(200)
+        return when {
+            text == query -> 3000
+            text.startsWith(query) -> 2000 + brevity
+            text.contains(query) -> 1000 + brevity
+            else -> 0
+        }
     }
 
     // ---- Actions ----
@@ -370,14 +445,14 @@ class ControlService : AccessibilityService() {
         }
     }
 
-    /** Opens the best match for [name]. Returns the name of the app opened, or null. */
-    fun openApp(name: String): String? {
+    /** Opens the best match for [name]. Returns the app opened as (name, package), or null. */
+    fun openApp(name: String): Pair<String, String>? {
         val match = findApps(name).firstOrNull()?.takeIf { name.isNotBlank() } ?: return null
         val launch = packageManager.getLaunchIntentForPackage(match.second) ?: return null
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
             startActivity(launch)
-            match.first
+            match
         } catch (_: Exception) {
             null
         }

@@ -140,6 +140,8 @@ class SessionService : Service(), GeminiLive.Listener {
     }
 
     override fun onInterrupted() {
+        // Shown in the log because a noise that cuts Saathi off mid-task looks like it giving up.
+        if (SessionState.phase.value != Phase.LISTENING) SessionState.line(Who.INFO, "Heard something and paused.")
         audio?.interrupt()
         SessionState.endTurn()
         if (SessionState.phase.value == Phase.SPEAKING) SessionState.phase.value = Phase.LISTENING
@@ -160,6 +162,7 @@ class SessionService : Service(), GeminiLive.Listener {
     }
 
     override fun onToolCancelled(ids: List<String>) {
+        SessionState.line(Who.INFO, "Gemini cancelled an action it had asked for.")
         cancelledTools.addAll(ids.filter { it.isNotEmpty() })
     }
 
@@ -199,6 +202,7 @@ class SessionService : Service(), GeminiLive.Listener {
             } catch (e: Exception) {
                 failure("The action failed: ${e.message ?: e.javaClass.simpleName}")
             }
+            result.optString("error").takeIf { it.isNotEmpty() }?.let { SessionState.line(Who.INFO, "Did not work: $it") }
             if (!cancelledTools.remove(call.id)) live?.sendToolResponse(call.id, call.name, result)
         } finally {
             if (pendingTools.decrementAndGet() <= 0 && SessionState.phase.value == Phase.ACTING) {
@@ -211,11 +215,17 @@ class SessionService : Service(), GeminiLive.Listener {
 
     private fun failure(reason: String) = JSONObject().put("error", reason)
 
-    /** Waits for the screen to settle after an action, then shows Gemini what it looks like now. */
-    private suspend fun afterAction(result: JSONObject): JSONObject {
-        delay(SETTLE_MS)
+    /**
+     * Waits for the screen to settle after an action, then gives Gemini the new screen twice over:
+     * as a picture, and as text inside the action's own result. The text matters most. Without it
+     * the model can decide its next step from a picture taken before the new screen appeared, and
+     * then it either stops or repeats the action.
+     */
+    private suspend fun afterAction(result: JSONObject, expectedPackage: String? = null): JSONObject {
+        val control = ControlService.instance ?: return result
+        control.waitUntilSettled(expectedPackage, if (expectedPackage != null) 4_000L else 3_000L)
         pushFrame(force = true)
-        return result
+        return result.put("screen_now", control.describeScreen(maxNodes = SCREEN_NOW_ITEMS))
     }
 
     private suspend fun runTool(name: String, args: JSONObject): JSONObject {
@@ -234,6 +244,17 @@ class SessionService : Service(), GeminiLive.Listener {
                 SessionState.line(Who.ACTION, "${if (long) "Long press" else "Tap"} at ${args.optInt("x")}, ${args.optInt("y")}")
                 val ok = control.tap(pixelX("x"), pixelY("y"), long)
                 afterAction(if (ok) success() else failure("Android did not perform the tap."))
+            }
+
+            Tools.TAP_TEXT -> {
+                val text = args.optString("text").trim()
+                if (text.isEmpty()) return failure("Missing text.")
+                val found = control.findText(text)
+                    ?: return failure("Nothing on screen shows \"$text\". Pick an item from screen_now, or scroll.")
+                        .put("screen_now", control.describeScreen(maxNodes = SCREEN_NOW_ITEMS))
+                SessionState.line(Who.ACTION, "Tap \"${found.second.take(40)}\"")
+                val ok = control.tap(found.first.exactCenterX(), found.first.exactCenterY(), false)
+                afterAction(if (ok) success("Tapped \"${found.second.take(80)}\".") else failure("Android did not perform the tap."))
             }
 
             Tools.SWIPE -> {
@@ -299,8 +320,8 @@ class SessionService : Service(), GeminiLive.Listener {
                         }
                     )
                 }
-                SessionState.line(Who.ACTION, "Open $opened")
-                afterAction(success("Opened $opened."))
+                SessionState.line(Who.ACTION, "Open ${opened.first}")
+                afterAction(success("Opened ${opened.first}. Now carry on with the rest of the request."), opened.second)
             }
 
             Tools.LIST_APPS -> {
@@ -389,7 +410,7 @@ class SessionService : Service(), GeminiLive.Listener {
         private const val NOTIFICATION_ID = 1
         private const val FRAME_PAUSE_MS = 250L // on top of the one second Android enforces between screenshots
         private const val UNCHANGED_RESEND_MS = 5_000L
-        private const val SETTLE_MS = 600L
+        private const val SCREEN_NOW_ITEMS = 45
         private const val MAX_SESSION_MS = 10 * 60 * 1000L
 
         /** The running session, or null. */

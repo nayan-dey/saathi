@@ -13,11 +13,12 @@ You talk, it taps, swipes, types and opens apps. The model behind it is Google G
 | The session | `SessionService.kt` | A foreground service. Connects to Gemini, streams the microphone and screen pictures up, plays the reply, and runs the actions Gemini asks for. Ends after 10 minutes. |
 | The connection | `GeminiLive.kt` | The Gemini Live WebSocket (`BidiGenerateContent`): setup, audio, pictures, tool calls and results. |
 | Sound | `AudioIo.kt` | 16 kHz microphone in, 24 kHz speech out, with the phone's echo canceller on. |
-| Actions and instructions | `Tools.kt` | The eight actions the model may ask for, and its system prompt, including the safety rules. |
+| Actions and instructions | `Tools.kt` | The nine actions the model may ask for, and its system prompt, including the safety rules. |
 | Settings | `Prefs.kt` | The API key (encrypted with a key in the phone's keystore) and the model name. |
 | Screen | `MainActivity.kt` | One Compose screen: start and stop, a live log, and the setup steps. |
 
-The actions are `tap`, `swipe`, `scroll`, `type_text`, `press_key`, `open_app`, `list_apps` and `read_screen`.
+The actions are `tap`, `tap_text`, `swipe`, `scroll`, `type_text`, `press_key`, `open_app`, `list_apps` and `read_screen`.
+Each action waits for the screen to stop changing and returns the new screen as text, so the model plans its next step from what is really there.
 Positions are 0 to 1000 across the screen, so they do not depend on the phone's resolution.
 
 ## Install on a phone
