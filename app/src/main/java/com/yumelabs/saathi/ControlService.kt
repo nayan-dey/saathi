@@ -124,7 +124,11 @@ class ControlService : AccessibilityService() {
 
     /** The only events asked for are changes of window, which is when the app in front can change. */
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) syncOverlays()
+    }
+
+    /** Shows or hides the floating button and caption to match the app that is in front now. */
+    private fun syncOverlays() {
         val now = foregroundPackage() == packageName
         if (now == inPlato) return
         inPlato = now
@@ -152,6 +156,9 @@ class ControlService : AccessibilityService() {
         if (wait > 0) delay(wait)
         val bitmap = captureBitmap()
         lastShotAt = SystemClock.uptimeMillis()
+        // A session takes a picture every second or so. Checking here as well means a missed
+        // window event can never leave the stop button hidden for longer than that.
+        scope.launch { syncOverlays() }
         if (bitmap == null) return@withLock null
         try {
             val scale = maxEdge.toFloat() / max(bitmap.width, bitmap.height)
