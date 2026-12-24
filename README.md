@@ -19,6 +19,8 @@ The app is called Plato. Its Android package id is still `com.yumelabs.saathi`, 
 | Pictures | `Demo.kt`, `scripts/shots.sh` | A made-up session that the cloud build photographs on an emulator. Put `[shots]` in a commit message to run it. |
 
 The actions are `tap`, `tap_text`, `swipe`, `scroll`, `type_text`, `press_key`, `open_app`, `list_apps` and `read_screen`.
+
+A touch always lands on whatever is drawn on top. When a screen recorder's controls or a pop-up notification sit over the spot Plato wants, it presses the app's own button under them directly instead of touching the screen there. Where the app has no button it can press that way, it waits a few seconds for a pop-up to leave, and otherwise says the spot is blocked.
 Each action waits for the screen to stop changing and returns the new screen as text, so the model plans its next step from what is really there.
 Positions are 0 to 1000 across the screen, so they do not depend on the phone's resolution.
 

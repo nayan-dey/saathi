@@ -58,6 +58,64 @@ demo idle;       shot 10-light-idle 5
 demo acting;     shot 11-light-acting 5
 demo setup;      shot 12-light-setup 4
 
+# ---- Taps under things that float over an app ----
+# A touch lands on whatever is drawn on top. These steps put something over the Settings app and
+# ask Plato's phone control (through adb, see ControlService.dump) to tap an item underneath.
+# What the control saw goes to probe-*.txt and how each tap went to probe-log.txt.
+probe() { adb shell dumpsys activity service "$PKG/.ControlService" "$@"; }
+settings() { adb shell am start -W -a android.settings.SETTINGS > /dev/null; sleep "${1:-5}"; }
+
+# 1. Plato's own stop button over an item of the list.
+demo acting
+settings
+probe windows > shots/probe-1-own-button.txt
+shot 13-own-button 1
+probe tapcovered
+shot 14-own-button-after 5
+probe windows > shots/probe-2-own-button-after.txt
+
+# 2. An incoming call, which stays on screen as a pop-up over the top of the app.
+demo idle
+adb shell am force-stop com.android.settings
+settings
+probe windows > shots/probe-3-nothing-on-top.txt
+adb emu gsm call 5551234 || true
+shot 15-call-popup 8
+probe windows > shots/probe-4-call.txt
+probe tree > shots/probe-4-call-tree.txt
+# The page title is under the pop-up and is not a button, so this tap has nothing to press
+# directly. The pop-up stays, so it should end as "blocked", not as a tap on the pop-up.
+probe tap 218 194
+sleep 10
+# Scroll the list so that its buttons slide under the pop-up, then tap one of those.
+adb shell input swipe 540 1700 540 1250 600
+sleep 3
+probe windows > shots/probe-5-call-scrolled.txt
+shot 16-call-popup-scrolled 1
+probe tapcovered
+shot 17-call-popup-after 5
+probe windows > shots/probe-6-call-after.txt
+# Asked for by its own words, the pop-up itself is pressed: this declines the call.
+probe taptext Decline
+shot 17b-call-declined 5
+probe windows > shots/probe-6b-call-declined.txt
+adb emu gsm cancel 5551234 || true
+sleep 3
+
+# 3. A text message, which pops up for a few seconds and leaves by itself. The same tap on
+# the page title should wait for it to go and then land.
+adb shell am force-stop com.android.settings
+settings
+adb emu sms send 5551234 "Hello from the test" || true
+sleep 3
+probe windows > shots/probe-7-message.txt
+probe tree > shots/probe-7-message-tree.txt
+probe tap 218 194
+shot 18-message-popup 1
+shot 19-message-popup-after 9
+probe windows > shots/probe-8-message-after.txt
+
+adb logcat -d -s PlatoProbe:I > shots/probe-log.txt || true
 adb logcat -d -s AndroidRuntime:E > shots/crash.txt || true
 adb logcat -d | grep -A 14 "ANR in" > shots/frozen.txt || true
 ls -la shots

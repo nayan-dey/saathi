@@ -5,15 +5,18 @@ import android.accessibilityservice.GestureDescription
 import android.accessibilityservice.InputMethod
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.Region
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Log
 import android.text.InputType
 import android.text.SpannableString
 import android.text.Spanned
@@ -23,11 +26,13 @@ import android.view.Display
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.EditorInfo
 import android.widget.ImageView
 import android.widget.TextView
@@ -35,6 +40,7 @@ import androidx.compose.ui.graphics.toArgb
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -43,7 +49,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.FileDescriptor
+import java.io.PrintWriter
 import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.math.abs
@@ -209,7 +218,7 @@ class ControlService : AccessibilityService() {
     }
 
     /** The current screen as text: one line per button, field or label, with its 0..1000 position. */
-    fun describeScreen(maxNodes: Int = 90): String {
+    fun describeScreen(maxNodes: Int = 90, withFloating: Boolean = true): String {
         val root = rootInActiveWindow ?: return "The screen cannot be read right now."
         val (width, height) = screenSize()
         val lines = StringBuilder("App: ${root.packageName}\n")
@@ -248,7 +257,47 @@ class ControlService : AccessibilityService() {
 
         visit(root, 0)
         if (count >= maxNodes) lines.append("(more items are not listed)\n")
+        if (withFloating) lines.append(describeFloating(width, height))
         return lines.toString()
+    }
+
+    /**
+     * What is floating over the app, for the model: who owns it, which part of the screen it
+     * hides, and the words on it. Empty when nothing is.
+     */
+    private fun describeFloating(width: Int, height: Int): String {
+        val covers = covers()
+        if (covers.isEmpty() || width <= 0 || height <= 0) return ""
+        val lines = StringBuilder("On top of the app, not part of it (the app's items under these are listed above and still work):\n")
+        for (cover in covers.take(4)) {
+            val area = cover.area
+            fun across(px: Int) = (px * 1000f / width).roundToInt().coerceIn(0, 1000)
+            fun down(px: Int) = (px * 1000f / height).roundToInt().coerceIn(0, 1000)
+            lines.append("- ").append(ownerOf(cover.window).atSentenceStart())
+                .append(", hiding x ${across(area.left)} to ${across(area.right)}, y ${down(area.top)} to ${down(area.bottom)}")
+            val words = shownIn(cover).map { it.name.take(60) }.distinct().take(8)
+            if (words.isNotEmpty()) lines.append(": ").append(words.joinToString(", ") { "\"$it\"" })
+            lines.append('\n')
+        }
+        return lines.toString()
+    }
+
+    /** The first few pieces of visible text inside [root], in reading order. */
+    private fun wordsIn(root: AccessibilityNodeInfo?, limit: Int): List<String> {
+        val found = ArrayList<String>()
+        var visited = 0
+
+        fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 25 || found.size >= limit || visited++ > 300) return
+            if (node.isVisibleToUser && !node.isPassword) {
+                val name = node.text?.toString()?.trim().orEmpty().ifEmpty { node.contentDescription?.toString()?.trim().orEmpty() }
+                if (name.isNotEmpty() && name !in found) found.add(name.take(60))
+            }
+            for (index in 0 until node.childCount) visit(node.getChild(index), depth + 1)
+        }
+
+        visit(root, 0)
+        return found
     }
 
     /** The package of the app that is in front right now, or null. */
@@ -263,10 +312,10 @@ class ControlService : AccessibilityService() {
     suspend fun waitUntilSettled(expectedPackage: String? = null, maxMs: Long = 3_000L) {
         val deadline = SystemClock.uptimeMillis() + maxMs
         delay(350)
-        var last = describeScreen(maxNodes = 40)
+        var last = describeScreen(maxNodes = 40, withFloating = false)
         while (SystemClock.uptimeMillis() < deadline) {
             delay(250)
-            val now = describeScreen(maxNodes = 40)
+            val now = describeScreen(maxNodes = 40, withFloating = false)
             val inFront = expectedPackage == null || foregroundPackage() == expectedPackage
             // A screen that cannot be read yet is mid-change, however alike two failed reads look.
             if (now == last && inFront && rootInActiveWindow != null) return
@@ -274,19 +323,23 @@ class ControlService : AccessibilityService() {
         }
     }
 
+    /** An item found by its text: where it is, its full name, and what it floats in, if it is not part of the app. */
+    class Found(val area: Rect, val name: String, val node: AccessibilityNodeInfo, val floatingIn: String?)
+
     /**
-     * The visible item whose text or label best matches [wanted], as its place on screen and its
-     * full name. Null when nothing matches. When several match equally, the one nearest the top
-     * wins, which is the first result in a list.
+     * The visible item whose text or label best matches [wanted]. Null when nothing matches. When
+     * several match equally, the one nearest the top wins, which is the first result in a list.
+     * The app in front is searched first. Only when it has no match are things floating over it
+     * searched (a notification that popped up, a recorder's controls).
      */
-    fun findText(wanted: String): Pair<Rect, String>? {
+    fun findText(wanted: String): Found? {
         val query = wanted.trim().lowercase()
         val root = rootInActiveWindow
         if (query.isEmpty() || root == null) return null
         val (width, height) = screenSize()
         val bounds = Rect()
         var bestScore = 0
-        var best: Pair<Rect, String>? = null
+        var best: Found? = null
         var visited = 0
 
         fun visit(node: AccessibilityNodeInfo?, depth: Int) {
@@ -301,7 +354,7 @@ class ControlService : AccessibilityService() {
                     node.getBoundsInScreen(bounds)
                     if (!bounds.isEmpty && bounds.centerX() in 0 until width && bounds.centerY() in 0 until height) {
                         bestScore = score
-                        best = Rect(bounds) to text.ifEmpty { label }
+                        best = Found(Rect(bounds), text.ifEmpty { label }, node, null)
                     }
                 }
             }
@@ -309,6 +362,17 @@ class ControlService : AccessibilityService() {
         }
 
         visit(root, 0)
+        if (best == null) {
+            for (cover in covers()) {
+                for (item in shownIn(cover)) {
+                    val score = max(textScore(item.text, query), textScore(item.label, query))
+                    if (score > bestScore) {
+                        bestScore = score
+                        best = Found(item.area, item.name, item.node, ownerOf(cover.window).atSentenceStart())
+                    }
+                }
+            }
+        }
         return best
     }
 
@@ -327,20 +391,420 @@ class ControlService : AccessibilityService() {
 
     // ---- Actions ----
 
-    suspend fun tap(x: Float, y: Float, longPress: Boolean): Boolean {
+    /** How an action went. [note] is a sentence for the model: why it failed, or what was done differently. */
+    class Outcome(val ok: Boolean, val note: String? = null)
+
+    /**
+     * Taps a point of the screen. A touch always lands on whatever is drawn on top, so when a
+     * screen recorder's controls or a pop-up notification sit over the point, a plain tap would
+     * press those. In that case the app's own button under the point is pressed directly, which
+     * does not go through the screen at all. [item] is the item meant, when it is already known.
+     * With [floating] the thing on top is the one meant, so the tap is a plain one.
+     */
+    suspend fun tap(
+        x: Float,
+        y: Float,
+        longPress: Boolean,
+        item: AccessibilityNodeInfo? = null,
+        floating: Boolean = false,
+    ): Outcome = clearOfBubble(x, y) {
+        val cover = if (floating) null else coverAt(x, y)
+        if (cover == null) {
+            touch(x, y, longPress)
+        } else {
+            val owner = ownerOf(cover.window)
+            val target = if (item != null) pressable(item, longPress) else appItemAt(x, y, longPress)
+            val press = if (longPress) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
+            if (target != null && target.performAction(press)) {
+                Outcome(true, "${owner.atSentenceStart()} was floating over that spot, so the app's own item under it was pressed directly.")
+            } else if (waitForClear(x, y) == null) {
+                // A pop-up notification leaves by itself after a few seconds.
+                val touched = touch(x, y, longPress)
+                if (touched.ok) Outcome(true, "Waited for $owner to leave that spot, then tapped.") else touched
+            } else {
+                Outcome(
+                    false,
+                    "${owner.atSentenceStart()} is floating over that spot and would take the tap instead of the app. " +
+                        "Use tap_text on an item listed in screen_now, or ask the user to move it out of the way.",
+                )
+            }
+        }
+    }
+
+    private suspend fun touch(x: Float, y: Float, longPress: Boolean): Outcome {
         val path = Path().apply {
             moveTo(x, y)
             lineTo(x, y)
         }
-        return gesture(path, if (longPress) 700L else 60L)
+        val ok = gesture(path, if (longPress) 700L else 60L)
+        return Outcome(ok, if (ok) null else "Android did not perform the tap.")
     }
 
-    suspend fun swipe(fromX: Float, fromY: Float, toX: Float, toY: Float, durationMs: Long = 350L): Boolean {
-        val path = Path().apply {
-            moveTo(fromX, fromY)
-            lineTo(toX, toY)
+    /** A drag. The whole drag goes to whatever is on top where it starts, so that point has to be clear. */
+    suspend fun swipe(fromX: Float, fromY: Float, toX: Float, toY: Float, durationMs: Long = 350L): Outcome =
+        clearOfBubble(fromX, fromY) {
+            val cover = if (coverAt(fromX, fromY) == null) null else waitForClear(fromX, fromY)
+            if (cover != null) {
+                Outcome(
+                    false,
+                    "${ownerOf(cover.window).atSentenceStart()} is floating over the point where the swipe starts and would take it. " +
+                        "Start the swipe somewhere else.",
+                )
+            } else {
+                val path = Path().apply {
+                    moveTo(fromX, fromY)
+                    lineTo(toX, toY)
+                }
+                val ok = gesture(path, durationMs)
+                Outcome(ok, if (ok) null else "Android did not perform the swipe.")
+            }
         }
-        return gesture(path, durationMs)
+
+    /** True when a touch at this point would land on something floating over the app, Plato's own button included. */
+    fun isCovered(x: Float, y: Float): Boolean =
+        bubbleArea()?.contains(x.toInt(), y.toInt()) == true || coverAt(x, y) != null
+
+    // ---- Things floating over the app ----
+
+    /** A window drawn over the app in front that takes touches, with the part of the screen it takes them on. */
+    private class Cover(val window: AccessibilityWindowInfo, val area: Rect, val region: Region?) {
+        fun holds(x: Int, y: Int) = region?.contains(x, y) ?: area.contains(x, y)
+    }
+
+    /**
+     * Everything floating over the app in front that would swallow a touch meant for the app:
+     * another app's bubble or controls, a notification that has popped up, the volume panel.
+     * The status bar and the navigation bar are left out, since taps there are meant for them,
+     * and so are the keyboard and the app's own menus and pop-ups.
+     */
+    private fun covers(): List<Cover> {
+        val root = rootInActiveWindow ?: return emptyList()
+        val all = try {
+            windows
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        val active = all.firstOrNull { it.id == root.windowId } ?: return emptyList()
+        val (width, height) = screenSize()
+        val content = contentArea()
+        val mine = listOfNotNull(bubbleArea(), areaOf(caption))
+        val found = ArrayList<Cover>()
+        for (window in all) {
+            if (window.id == active.id || window.layer <= active.layer) continue
+            if (window.type != AccessibilityWindowInfo.TYPE_SYSTEM &&
+                window.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
+            ) {
+                continue
+            }
+            val area = Rect()
+            window.getBoundsInScreen(area)
+            if (area.isEmpty || !Rect.intersects(area, content)) continue
+            // Something that takes touches on nearly the whole screen is not floating over the app.
+            // It is the screen. Treating it as a cover would reroute every tap.
+            if (area.width().toLong() * area.height() > width.toLong() * height * 8 / 10) continue
+            if (area in mine) continue
+            if (window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+                window.root?.packageName?.toString() == packageName
+            ) {
+                continue
+            }
+            val region = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                Region().also { window.getRegionInScreen(it) }
+            } else {
+                null
+            }
+            found.add(Cover(window, area, region))
+        }
+        return found
+    }
+
+    /** The screen without the status bar and the navigation bar. */
+    private fun contentArea(): Rect {
+        val (width, height) = screenSize()
+        val bars = getSystemService(WindowManager::class.java).maximumWindowMetrics.windowInsets
+            .getInsetsIgnoringVisibility(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+        return Rect(bars.left, bars.top, width - bars.right, height - bars.bottom)
+    }
+
+    /** One item inside a floating window. [depthOrder] is its drawing order at each level down from the window. */
+    private class Shown(
+        val node: AccessibilityNodeInfo,
+        val area: Rect,
+        val text: String,
+        val label: String,
+        val depthOrder: IntArray,
+    ) {
+        val name get() = text.ifEmpty { label }
+    }
+
+    /**
+     * The named items of a floating window that can really be seen. Android's word for it is
+     * not enough here: a notification pops up in the window that also holds the whole pull-down
+     * panel, and that panel's switches report themselves as visible while the notification is
+     * drawn over them. So an item counts only when its middle is inside the part of the screen
+     * the window takes touches on, clear of the status bar, and nothing else in the window is
+     * drawn over it.
+     */
+    private fun shownIn(cover: Cover): List<Shown> {
+        val content = contentArea()
+        val all = ArrayList<Shown>()
+
+        fun visit(node: AccessibilityNodeInfo?, depth: Int, above: IntArray) {
+            if (node == null || depth > 30 || all.size >= 300) return
+            val order = above + node.drawingOrder
+            if (node.isVisibleToUser) {
+                val bounds = Rect()
+                node.getBoundsInScreen(bounds)
+                val text = if (node.isPassword) "" else node.text?.toString()?.trim().orEmpty()
+                val label = node.contentDescription?.toString()?.trim().orEmpty()
+                if (!bounds.isEmpty && (node.isClickable || text.isNotEmpty() || label.isNotEmpty())) {
+                    all.add(Shown(node, bounds, text, label, order))
+                }
+            }
+            for (index in 0 until node.childCount) visit(node.getChild(index), depth + 1, order)
+        }
+
+        visit(cover.window.root, 0, IntArray(0))
+        return all.filter { item ->
+            val x = item.area.centerX()
+            val y = item.area.centerY()
+            item.name.isNotEmpty() && content.contains(x, y) && cover.holds(x, y) &&
+                all.none { other -> other !== item && other.area.contains(x, y) && drawnOver(other.depthOrder, item.depthOrder) }
+        }
+    }
+
+    /**
+     * True when the item at [upper] is painted after the one at [lower] and is not inside it or
+     * around it. The two are compared at the first level where their places in the window differ.
+     */
+    private fun drawnOver(upper: IntArray, lower: IntArray): Boolean {
+        for (level in 0 until minOf(upper.size, lower.size)) {
+            if (upper[level] != lower[level]) return upper[level] > lower[level]
+        }
+        return false
+    }
+
+    private fun coverAt(x: Float, y: Float): Cover? = covers().firstOrNull { it.holds(x.toInt(), y.toInt()) }
+
+    /** Waits a few seconds for the point to become clear. Returns what still covers it, or null. */
+    private suspend fun waitForClear(x: Float, y: Float): Cover? {
+        val deadline = SystemClock.uptimeMillis() + COVER_WAIT_MS
+        var cover = coverAt(x, y)
+        while (cover != null && SystemClock.uptimeMillis() < deadline) {
+            delay(300)
+            cover = coverAt(x, y)
+        }
+        return cover
+    }
+
+    /** A name for whatever owns a floating window, as the user would know it. */
+    private fun ownerOf(window: AccessibilityWindowInfo): String {
+        val owner = window.root?.packageName?.toString()
+        val label = owner?.let {
+            try {
+                packageManager.getApplicationLabel(packageManager.getApplicationInfo(it, 0)).toString()
+            } catch (_: Exception) {
+                null
+            }
+        }
+        val title = window.title?.toString()?.trim().orEmpty()
+        return when {
+            !label.isNullOrBlank() -> "something from $label"
+            title.isNotEmpty() -> "\"$title\""
+            else -> "something from another app"
+        }
+    }
+
+    private fun String.atSentenceStart() = replaceFirstChar { it.uppercase() }
+
+    /** The smallest tappable item of the app under a point, or null. */
+    private fun appItemAt(x: Float, y: Float, longPress: Boolean): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        val px = x.toInt()
+        val py = y.toInt()
+        val bounds = Rect()
+        var best: AccessibilityNodeInfo? = null
+        var bestSize = Long.MAX_VALUE
+        var visited = 0
+
+        fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 40 || visited++ > 2000) return
+            if (node.isVisibleToUser && (if (longPress) node.isLongClickable else node.isClickable)) {
+                node.getBoundsInScreen(bounds)
+                val size = bounds.width().toLong() * bounds.height()
+                if (bounds.contains(px, py) && size < bestSize) {
+                    best = node
+                    bestSize = size
+                }
+            }
+            for (index in 0 until node.childCount) visit(node.getChild(index), depth + 1)
+        }
+
+        visit(root, 0)
+        return best?.takeIf { smallEnough(it) }
+    }
+
+    /** [node] itself if it can be pressed, otherwise the nearest thing around it that can. */
+    private fun pressable(node: AccessibilityNodeInfo, longPress: Boolean): AccessibilityNodeInfo? {
+        var current: AccessibilityNodeInfo? = node
+        var steps = 0
+        while (current != null && steps++ < 10) {
+            if (if (longPress) current.isLongClickable else current.isClickable) return current.takeIf { smallEnough(it) }
+            current = current.parent
+        }
+        return null
+    }
+
+    /**
+     * Some apps mark a whole page as one tappable area and work out from the touch position
+     * what was meant. Pressing that directly carries no position, so it is not trusted.
+     */
+    private fun smallEnough(node: AccessibilityNodeInfo): Boolean {
+        val (width, height) = screenSize()
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        return bounds.width().toLong() * bounds.height() < width.toLong() * height * 4 / 10
+    }
+
+    /** Where Plato's own floating button is on the screen, or null while it is not shown. */
+    private fun bubbleArea(): Rect? = areaOf(bubble)
+
+    private fun areaOf(shown: View?): Rect? {
+        val view = shown?.takeIf { it.isAttachedToWindow && it.width > 0 } ?: return null
+        val at = IntArray(2)
+        view.getLocationOnScreen(at)
+        return Rect(at[0], at[1], at[0] + view.width, at[1] + view.height)
+    }
+
+    /**
+     * Runs [action] with Plato's own floating button out of the way when it sits on the point
+     * the action touches. The button stays visible. It only stops taking touches for a moment.
+     */
+    private suspend fun <T> clearOfBubble(x: Float, y: Float, action: suspend () -> T): T {
+        if (bubbleArea()?.contains(x.toInt(), y.toInt()) != true) return action()
+        setBubbleTouchable(false)
+        return try {
+            delay(BUBBLE_ASIDE_MS)
+            action()
+        } finally {
+            withContext(NonCancellable) { setBubbleTouchable(true) }
+        }
+    }
+
+    private suspend fun setBubbleTouchable(touchable: Boolean) = withContext(Dispatchers.Main.immediate) {
+        val view = bubble ?: return@withContext
+        val params = bubbleParams ?: return@withContext
+        val flag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        params.flags = if (touchable) params.flags and flag.inv() else params.flags or flag
+        runCatching { getSystemService(WindowManager::class.java).updateViewLayout(view, params) }
+    }
+
+    // ---- Checking from a computer ----
+
+    /**
+     * Lets a developer look at and exercise this service over a USB cable:
+     * `adb shell dumpsys activity service <this service> [windows | tap X Y | taptext WORDS | tapcovered]`.
+     * Android lets only adb and the system itself call this, never another app. The cloud build
+     * uses it to check, on an emulator, that taps reach the app under a floating window.
+     */
+    override fun dump(fd: FileDescriptor?, writer: PrintWriter?, args: Array<out String>?) {
+        val out = writer ?: return
+        if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE == 0) return
+        val words = args?.toList().orEmpty()
+        val (width, height) = screenSize()
+        when (words.firstOrNull() ?: "windows") {
+            "windows" -> {
+                val activeId = rootInActiveWindow?.windowId
+                val coverIds = covers().map { it.window.id }
+                val area = Rect()
+                for (window in runCatching { windows }.getOrDefault(emptyList())) {
+                    window.getBoundsInScreen(area)
+                    out.println(
+                        "layer ${window.layer} type ${window.type} $area \"${window.title}\" ${window.root?.packageName}" +
+                            (if (window.id == activeId) " ACTIVE" else "") + (if (window.id in coverIds) " COVER" else "")
+                    )
+                }
+                out.println("bubble ${bubbleArea()} caption ${areaOf(caption)}")
+                out.println(describeScreen())
+            }
+            "tap" -> {
+                val x = (words.getOrNull(1)?.toFloatOrNull() ?: return) / 1000f * width
+                val y = (words.getOrNull(2)?.toFloatOrNull() ?: return) / 1000f * height
+                probe("tap ${words[1]} ${words[2]}") { tap(x, y, longPress = false) }
+            }
+            "taptext" -> {
+                val wanted = words.drop(1).joinToString(" ")
+                val found = findText(wanted)
+                if (found == null) {
+                    Log.i(PROBE, "taptext $wanted -> nothing shows it")
+                } else {
+                    probe("taptext \"${found.name}\"") {
+                        tap(found.area.exactCenterX(), found.area.exactCenterY(), false, found.node, found.floatingIn != null)
+                    }
+                }
+            }
+            "tapcovered" -> {
+                // The first tappable item of the app that is partly under something floating,
+                // tapped at a point that is under it.
+                val floating = listOfNotNull(bubbleArea()) + covers().map { it.area }
+                val bounds = Rect()
+                val shared = Rect()
+                var chosen: Pair<Rect, String>? = null
+                fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+                    if (node == null || depth > 40 || chosen != null) return
+                    if (node.isVisibleToUser && node.isClickable) {
+                        node.getBoundsInScreen(bounds)
+                        for (area in floating) {
+                            if (chosen == null && shared.setIntersect(bounds, area) &&
+                                isCovered(shared.exactCenterX(), shared.exactCenterY())
+                            ) {
+                                chosen = Rect(shared) to (wordsIn(node, 1).firstOrNull() ?: "unnamed item")
+                            }
+                        }
+                    }
+                    for (index in 0 until node.childCount) visit(node.getChild(index), depth + 1)
+                }
+                visit(rootInActiveWindow, 0)
+                val target = chosen
+                if (target == null) {
+                    Log.i(PROBE, "tapcovered -> no tappable item of the app is under anything")
+                } else {
+                    probe("tapcovered \"${target.second}\" at ${target.first}") {
+                        tap(target.first.exactCenterX(), target.first.exactCenterY(), longPress = false)
+                    }
+                }
+            }
+            "tree" -> {
+                // Everything inside each floating window, to see what it really holds.
+                val bounds = Rect()
+                fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+                    if (node == null || depth > 30) return
+                    node.getBoundsInScreen(bounds)
+                    out.println(
+                        " ".repeat(depth) + "${node.className?.toString()?.substringAfterLast('.')} $bounds" +
+                            " id=${node.viewIdResourceName?.substringAfterLast('/')} text=${node.text} label=${node.contentDescription}" +
+                            (if (node.isVisibleToUser) " shown" else " hidden") + (if (node.isClickable) " tappable" else "") +
+                            (if (node.isImportantForAccessibility) "" else " unimportant") + " order=${node.drawingOrder}"
+                    )
+                    for (index in 0 until node.childCount) visit(node.getChild(index), depth + 1)
+                }
+                for (cover in covers()) {
+                    out.println("COVER ${cover.area} region ${cover.region}")
+                    visit(cover.window.root, 0)
+                }
+            }
+            else -> out.println("Unknown command.")
+        }
+    }
+
+    /** Runs one action off the calling thread and writes how it went to the log. */
+    private fun probe(what: String, action: suspend () -> Outcome) {
+        scope.launch(Dispatchers.Default) {
+            val before = foregroundPackage()
+            val outcome = runCatching { action() }.getOrElse { Outcome(false, "threw $it") }
+            delay(1500)
+            Log.i(PROBE, "$what -> ok=${outcome.ok} note=${outcome.note} | in front before: $before, after: ${foregroundPackage()}")
+        }
     }
 
     private suspend fun gesture(path: Path, durationMs: Long): Boolean = suspendCancellableCoroutine { continuation ->
@@ -681,5 +1145,8 @@ class ControlService : AccessibilityService() {
         private const val MIN_SHOT_GAP_MS = 1_050L
         private const val CAPTION_STAYS_MS = 4_500L
         private const val CAPTION_CHARS = 150
+        private const val COVER_WAIT_MS = 6_000L
+        private const val BUBBLE_ASIDE_MS = 300L
+        private const val PROBE = "PlatoProbe"
     }
 }

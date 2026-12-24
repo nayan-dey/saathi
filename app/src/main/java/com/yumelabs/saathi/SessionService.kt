@@ -229,6 +229,13 @@ class SessionService : Service(), GeminiLive.Listener {
 
     private fun failure(reason: String) = JSONObject().put("error", reason)
 
+    /** An action's outcome as a result for the model. [done] is what to say when it simply worked. */
+    private fun result(outcome: ControlService.Outcome, done: String = "done"): JSONObject = when {
+        !outcome.ok -> failure(outcome.note ?: "Android did not perform the action.")
+        outcome.note != null -> success(if (done == "done") outcome.note else "$done ${outcome.note}")
+        else -> success(done)
+    }
+
     /**
      * Waits for the screen to settle after an action, then gives Gemini the new screen twice over:
      * as a picture, and as text inside the action's own result. The text matters most. Without it
@@ -256,8 +263,7 @@ class SessionService : Service(), GeminiLive.Listener {
                 missing("x", "y")?.let { return failure("Missing $it.") }
                 val long = args.optBoolean("long_press", false)
                 SessionState.line(Who.ACTION, "${if (long) "Long press" else "Tap"} at ${args.optInt("x")}, ${args.optInt("y")}")
-                val ok = control.tap(pixelX("x"), pixelY("y"), long)
-                afterAction(if (ok) success() else failure("Android did not perform the tap."))
+                afterAction(result(control.tap(pixelX("x"), pixelY("y"), long)))
             }
 
             Tools.TAP_TEXT -> {
@@ -266,34 +272,47 @@ class SessionService : Service(), GeminiLive.Listener {
                 val found = control.findText(text)
                     ?: return failure("Nothing on screen shows \"$text\". Pick an item from screen_now, or scroll.")
                         .put("screen_now", control.describeScreen(maxNodes = SCREEN_NOW_ITEMS))
-                SessionState.line(Who.ACTION, "Tap \"${found.second.take(40)}\"")
-                val ok = control.tap(found.first.exactCenterX(), found.first.exactCenterY(), false)
-                afterAction(if (ok) success("Tapped \"${found.second.take(80)}\".") else failure("Android did not perform the tap."))
+                SessionState.line(Who.ACTION, "Tap \"${found.name.take(40)}\"")
+                val outcome = control.tap(
+                    found.area.exactCenterX(), found.area.exactCenterY(), false, found.node, floating = found.floatingIn != null,
+                )
+                // Saying where the item was keeps the model from mistaking a notification for part of the app.
+                val where = found.floatingIn?.let { " That item is not in the app itself. $it is floating over the app and it is on that." }.orEmpty()
+                afterAction(result(outcome, "Tapped \"${found.name.take(80)}\".$where"))
             }
 
             Tools.SWIPE -> {
                 missing("from_x", "from_y", "to_x", "to_y")?.let { return failure("Missing $it.") }
                 SessionState.line(Who.ACTION, "Swipe")
-                val ok = control.swipe(pixelX("from_x"), pixelY("from_y"), pixelX("to_x"), pixelY("to_y"))
-                afterAction(if (ok) success() else failure("Android did not perform the swipe."))
+                afterAction(result(control.swipe(pixelX("from_x"), pixelY("from_y"), pixelX("to_x"), pixelY("to_y"))))
             }
 
             Tools.SCROLL -> {
                 val direction = args.optString("direction")
-                val midX = width / 2f
                 val midY = height / 2f
                 val reachX = width * 0.30f
                 val reachY = height * 0.25f
+                if (direction !in Tools.DIRECTIONS) return failure("direction must be up, down, left or right.")
+                // The drag runs down the middle of the screen, unless something floating there would
+                // take it. Then it runs down one side instead.
+                val startY = when (direction) {
+                    "down" -> midY + reachY
+                    "up" -> midY - reachY
+                    else -> midY
+                }
+                val midX = listOf(0.5f, 0.3f, 0.7f).map { width * it }.let { columns ->
+                    if (direction == "left" || direction == "right") columns.first()
+                    else columns.firstOrNull { !control.isCovered(it, startY) } ?: columns.first()
+                }
                 // Seeing what is further down means dragging the content up, and so on.
-                val ok = when (direction) {
+                val outcome = when (direction) {
                     "down" -> control.swipe(midX, midY + reachY, midX, midY - reachY)
                     "up" -> control.swipe(midX, midY - reachY, midX, midY + reachY)
                     "right" -> control.swipe(midX + reachX, midY, midX - reachX, midY)
-                    "left" -> control.swipe(midX - reachX, midY, midX + reachX, midY)
-                    else -> return failure("direction must be up, down, left or right.")
+                    else -> control.swipe(midX - reachX, midY, midX + reachX, midY)
                 }
                 SessionState.line(Who.ACTION, "Scroll $direction")
-                afterAction(if (ok) success() else failure("Android did not perform the scroll."))
+                afterAction(result(outcome))
             }
 
             Tools.TYPE_TEXT -> {
