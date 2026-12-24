@@ -273,7 +273,7 @@ class ControlService : AccessibilityService() {
             val area = cover.area
             fun across(px: Int) = (px * 1000f / width).roundToInt().coerceIn(0, 1000)
             fun down(px: Int) = (px * 1000f / height).roundToInt().coerceIn(0, 1000)
-            lines.append("- ").append(ownerOf(cover.window))
+            lines.append("- ").append(ownerOf(cover.window).atSentenceStart())
                 .append(", hiding x ${across(area.left)} to ${across(area.right)}, y ${down(area.top)} to ${down(area.bottom)}")
             val words = shownIn(cover).map { it.name.take(60) }.distinct().take(8)
             if (words.isNotEmpty()) lines.append(": ").append(words.joinToString(", ") { "\"$it\"" })
@@ -368,7 +368,7 @@ class ControlService : AccessibilityService() {
                     val score = max(textScore(item.text, query), textScore(item.label, query))
                     if (score > bestScore) {
                         bestScore = score
-                        best = Found(item.area, item.name, item.node, ownerOf(cover.window))
+                        best = Found(item.area, item.name, item.node, ownerOf(cover.window).atSentenceStart())
                     }
                 }
             }
@@ -416,7 +416,7 @@ class ControlService : AccessibilityService() {
             val target = if (item != null) pressable(item, longPress) else appItemAt(x, y, longPress)
             val press = if (longPress) AccessibilityNodeInfo.ACTION_LONG_CLICK else AccessibilityNodeInfo.ACTION_CLICK
             if (target != null && target.performAction(press)) {
-                Outcome(true, "$owner was floating over that spot, so the app's own item under it was pressed directly.")
+                Outcome(true, "${owner.atSentenceStart()} was floating over that spot, so the app's own item under it was pressed directly.")
             } else if (waitForClear(x, y) == null) {
                 // A pop-up notification leaves by itself after a few seconds.
                 val touched = touch(x, y, longPress)
@@ -424,7 +424,7 @@ class ControlService : AccessibilityService() {
             } else {
                 Outcome(
                     false,
-                    "$owner is floating over that spot and would take the tap instead of the app. " +
+                    "${owner.atSentenceStart()} is floating over that spot and would take the tap instead of the app. " +
                         "Use tap_text on an item listed in screen_now, or ask the user to move it out of the way.",
                 )
             }
@@ -447,7 +447,7 @@ class ControlService : AccessibilityService() {
             if (cover != null) {
                 Outcome(
                     false,
-                    "${ownerOf(cover.window)} is floating over the point where the swipe starts and would take it. " +
+                    "${ownerOf(cover.window).atSentenceStart()} is floating over the point where the swipe starts and would take it. " +
                         "Start the swipe somewhere else.",
                 )
             } else {
@@ -609,11 +609,13 @@ class ControlService : AccessibilityService() {
         }
         val title = window.title?.toString()?.trim().orEmpty()
         return when {
-            !label.isNullOrBlank() -> "Something from $label"
+            !label.isNullOrBlank() -> "something from $label"
             title.isNotEmpty() -> "\"$title\""
-            else -> "Something from another app"
+            else -> "something from another app"
         }
     }
+
+    private fun String.atSentenceStart() = replaceFirstChar { it.uppercase() }
 
     /** The smallest tappable item of the app under a point, or null. */
     private fun appItemAt(x: Float, y: Float, longPress: Boolean): AccessibilityNodeInfo? {
