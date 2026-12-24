@@ -275,33 +275,23 @@ class ControlService : AccessibilityService() {
             fun down(px: Int) = (px * 1000f / height).roundToInt().coerceIn(0, 1000)
             lines.append("- ").append(ownerOf(cover.window))
                 .append(", hiding x ${across(area.left)} to ${across(area.right)}, y ${down(area.top)} to ${down(area.bottom)}")
-            val words = wordsIn(cover.window.root, limit = 6, within = cover)
+            val words = shownIn(cover).map { it.name.take(60) }.distinct().take(8)
             if (words.isNotEmpty()) lines.append(": ").append(words.joinToString(", ") { "\"$it\"" })
             lines.append('\n')
         }
         return lines.toString()
     }
 
-    /**
-     * The first few pieces of visible text inside [root], in reading order. With [within], only
-     * text that sits inside that floating window's part of the screen counts. A notification
-     * pops up in a window that also holds the whole pull-down panel, which reports its hidden
-     * switches as visible.
-     */
-    private fun wordsIn(root: AccessibilityNodeInfo?, limit: Int, within: Cover? = null): List<String> {
+    /** The first few pieces of visible text inside [root], in reading order. */
+    private fun wordsIn(root: AccessibilityNodeInfo?, limit: Int): List<String> {
         val found = ArrayList<String>()
-        val bounds = Rect()
         var visited = 0
 
         fun visit(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 25 || found.size >= limit || visited++ > 400) return
+            if (node == null || depth > 25 || found.size >= limit || visited++ > 300) return
             if (node.isVisibleToUser && !node.isPassword) {
                 val name = node.text?.toString()?.trim().orEmpty().ifEmpty { node.contentDescription?.toString()?.trim().orEmpty() }
-                val inside = within == null || run {
-                    node.getBoundsInScreen(bounds)
-                    !bounds.isEmpty && within.holds(bounds.centerX(), bounds.centerY())
-                }
-                if (name.isNotEmpty() && inside && name !in found) found.add(name.take(60))
+                if (name.isNotEmpty() && name !in found) found.add(name.take(60))
             }
             for (index in 0 until node.childCount) visit(node.getChild(index), depth + 1)
         }
@@ -352,7 +342,7 @@ class ControlService : AccessibilityService() {
         var best: Found? = null
         var visited = 0
 
-        fun visit(node: AccessibilityNodeInfo?, depth: Int, floatingIn: String?, within: Cover?) {
+        fun visit(node: AccessibilityNodeInfo?, depth: Int) {
             if (node == null || depth > 40 || visited++ > 2000) return
             if (node.isVisibleToUser && !node.isPassword) {
                 val text = node.text?.toString()?.trim().orEmpty()
@@ -362,21 +352,25 @@ class ControlService : AccessibilityService() {
                 if (node.isEditable) score /= 10
                 if (score > bestScore) {
                     node.getBoundsInScreen(bounds)
-                    val inside = within == null || within.holds(bounds.centerX(), bounds.centerY())
-                    if (!bounds.isEmpty && inside && bounds.centerX() in 0 until width && bounds.centerY() in 0 until height) {
+                    if (!bounds.isEmpty && bounds.centerX() in 0 until width && bounds.centerY() in 0 until height) {
                         bestScore = score
-                        best = Found(Rect(bounds), text.ifEmpty { label }, node, floatingIn)
+                        best = Found(Rect(bounds), text.ifEmpty { label }, node, null)
                     }
                 }
             }
-            for (index in 0 until node.childCount) visit(node.getChild(index), depth + 1, floatingIn, within)
+            for (index in 0 until node.childCount) visit(node.getChild(index), depth + 1)
         }
 
-        visit(root, 0, null, null)
+        visit(root, 0)
         if (best == null) {
             for (cover in covers()) {
-                visited = 0
-                visit(cover.window.root, 0, ownerOf(cover.window), cover)
+                for (item in shownIn(cover)) {
+                    val score = max(textScore(item.text, query), textScore(item.label, query))
+                    if (score > bestScore) {
+                        bestScore = score
+                        best = Found(item.area, item.name, item.node, ownerOf(cover.window))
+                    }
+                }
             }
         }
         return best
@@ -492,9 +486,7 @@ class ControlService : AccessibilityService() {
         }
         val active = all.firstOrNull { it.id == root.windowId } ?: return emptyList()
         val (width, height) = screenSize()
-        val bars = getSystemService(WindowManager::class.java).maximumWindowMetrics.windowInsets
-            .getInsetsIgnoringVisibility(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-        val content = Rect(bars.left, bars.top, width - bars.right, height - bars.bottom)
+        val content = contentArea()
         val mine = listOfNotNull(bubbleArea(), areaOf(caption))
         val found = ArrayList<Cover>()
         for (window in all) {
@@ -524,6 +516,72 @@ class ControlService : AccessibilityService() {
             found.add(Cover(window, area, region))
         }
         return found
+    }
+
+    /** The screen without the status bar and the navigation bar. */
+    private fun contentArea(): Rect {
+        val (width, height) = screenSize()
+        val bars = getSystemService(WindowManager::class.java).maximumWindowMetrics.windowInsets
+            .getInsetsIgnoringVisibility(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+        return Rect(bars.left, bars.top, width - bars.right, height - bars.bottom)
+    }
+
+    /** One item inside a floating window. [depthOrder] is its drawing order at each level down from the window. */
+    private class Shown(
+        val node: AccessibilityNodeInfo,
+        val area: Rect,
+        val text: String,
+        val label: String,
+        val depthOrder: IntArray,
+    ) {
+        val name get() = text.ifEmpty { label }
+    }
+
+    /**
+     * The named items of a floating window that can really be seen. Android's word for it is
+     * not enough here: a notification pops up in the window that also holds the whole pull-down
+     * panel, and that panel's switches report themselves as visible while the notification is
+     * drawn over them. So an item counts only when its middle is inside the part of the screen
+     * the window takes touches on, clear of the status bar, and nothing else in the window is
+     * drawn over it.
+     */
+    private fun shownIn(cover: Cover): List<Shown> {
+        val content = contentArea()
+        val all = ArrayList<Shown>()
+
+        fun visit(node: AccessibilityNodeInfo?, depth: Int, above: IntArray) {
+            if (node == null || depth > 30 || all.size >= 300) return
+            val order = above + node.drawingOrder
+            if (node.isVisibleToUser) {
+                val bounds = Rect()
+                node.getBoundsInScreen(bounds)
+                val text = if (node.isPassword) "" else node.text?.toString()?.trim().orEmpty()
+                val label = node.contentDescription?.toString()?.trim().orEmpty()
+                if (!bounds.isEmpty && (node.isClickable || text.isNotEmpty() || label.isNotEmpty())) {
+                    all.add(Shown(node, bounds, text, label, order))
+                }
+            }
+            for (index in 0 until node.childCount) visit(node.getChild(index), depth + 1, order)
+        }
+
+        visit(cover.window.root, 0, IntArray(0))
+        return all.filter { item ->
+            val x = item.area.centerX()
+            val y = item.area.centerY()
+            item.name.isNotEmpty() && content.contains(x, y) && cover.holds(x, y) &&
+                all.none { other -> other !== item && other.area.contains(x, y) && drawnOver(other.depthOrder, item.depthOrder) }
+        }
+    }
+
+    /**
+     * True when the item at [upper] is painted after the one at [lower] and is not inside it or
+     * around it. The two are compared at the first level where their places in the window differ.
+     */
+    private fun drawnOver(upper: IntArray, lower: IntArray): Boolean {
+        for (level in 0 until minOf(upper.size, lower.size)) {
+            if (upper[level] != lower[level]) return upper[level] > lower[level]
+        }
+        return false
     }
 
     private fun coverAt(x: Float, y: Float): Cover? = covers().firstOrNull { it.holds(x.toInt(), y.toInt()) }

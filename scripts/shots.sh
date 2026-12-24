@@ -95,6 +95,10 @@ shot 16-call-popup-scrolled 1
 probe tapcovered
 shot 17-call-popup-after 5
 probe windows > shots/probe-6-call-after.txt
+# Asked for by its own words, the pop-up itself is pressed: this declines the call.
+probe taptext Decline
+shot 17b-call-declined 5
+probe windows > shots/probe-6b-call-declined.txt
 adb emu gsm cancel 5551234 || true
 sleep 3
 
