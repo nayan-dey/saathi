@@ -10,6 +10,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -82,6 +83,8 @@ fun SetupScreen(
     var modelNote by remember { mutableStateOf<String?>(null) }
     var captions by remember { mutableStateOf(prefs.captions) }
     var copied by remember { mutableStateOf(false) }
+    var showGuide by remember { mutableStateOf(Demo.guideOpen) }
+    var pasteNote by remember { mutableStateOf<String?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         onPermissionResult()
@@ -114,9 +117,48 @@ fun SetupScreen(
             StepCard(
                 number = 1,
                 title = "Gemini API key",
-                body = "Create a free key at aistudio.google.com and paste it here. It is stored encrypted on this phone only.",
+                body = "Plato talks to Google Gemini with your own key. A key is free to create, needs no payment " +
+                    "details, and is stored encrypted on this phone only.",
                 done = apiKey.isNotBlank(),
             ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(onClick = { context.openSettings(Intent.ACTION_VIEW, Uri.parse(KEY_PAGE)) }) {
+                        Text("Get a key")
+                    }
+                    OutlinedButton(
+                        enabled = !sessionActive,
+                        onClick = {
+                            val pasted = context.clipboardText()
+                            // A key is one unbroken run of letters, digits, dashes and underscores.
+                            if (pasted.length in 20..200 && pasted.none { it.isWhitespace() }) {
+                                onApiKeyChange(pasted)
+                                pasteNote = "Pasted. Tap Check key to make sure it works."
+                            } else {
+                                pasteNote = "The clipboard does not hold a key. Copy the key on Google's page first."
+                            }
+                        },
+                    ) { Text("Paste key") }
+                }
+                pasteNote?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        "On Jio's 18-month Google AI Pro plan? It works here too. Sign in with the Google account " +
+                            "your plan is on when you get the key.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    )
+                }
+                TextButton(onClick = { showGuide = !showGuide }) {
+                    Text(if (showGuide) "Hide the steps" else "Show me where to click")
+                }
+                AnimatedVisibility(visible = showGuide) { KeyGuide() }
                 OutlinedTextField(
                     value = apiKey,
                     onValueChange = { onApiKeyChange(it.trim()) },
@@ -282,6 +324,57 @@ fun SetupScreen(
             Spacer(Modifier.height(8.dp))
         }
     }
+}
+
+/** Where Google hands out Gemini API keys. */
+private const val KEY_PAGE = "https://aistudio.google.com/api-keys"
+
+/** The steps on Google's page, in the order a first-time user meets them. */
+private val KEY_STEPS = listOf(
+    "Tap Get a key above. Google AI Studio opens in your browser on its API Keys page.",
+    "Sign in with your Google account. On the Jio plan, use the account the plan is on.",
+    "The first time, Google asks you to accept its Terms of Service. Accept, and it creates a project and a " +
+        "key for you by itself.",
+    "If no key is listed, tap Create API key, choose the project it offers and confirm.",
+    "Tap the key in the list and copy it.",
+    "Come back to Plato and tap Paste key.",
+    "Tap Check key and find models. Plato tells you whether the key works.",
+)
+
+@Composable
+private fun KeyGuide() {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        KEY_STEPS.forEachIndexed { index, step ->
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "${index + 1}",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(top = 1.dp),
+                )
+                Text(step, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+            }
+        }
+        Text(
+            "The free key is all Plato needs, with or without a Google plan. Google AI Pro members, including " +
+                "those on the Jio plan, can also claim monthly API credits in AI Studio under Claim monthly " +
+                "credits. Those need billing set up and only count on a paid key.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            "Keep the key to yourself. Anyone who has it can use your Gemini allowance.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+private fun Context.clipboardText(): String {
+    val clip = getSystemService(ClipboardManager::class.java)?.primaryClip ?: return ""
+    if (clip.itemCount == 0) return ""
+    return clip.getItemAt(0).coerceToText(this)?.toString()?.trim().orEmpty()
 }
 
 private fun Context.openSettings(action: String, data: Uri? = null) {

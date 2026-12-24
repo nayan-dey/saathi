@@ -25,7 +25,7 @@ Positions are 0 to 1000 across the screen, so they do not depend on the phone's 
 ## Install on a phone
 
 1. Download `plato.apk` from the [preview release](../../releases/tag/preview) and install it.
-2. Open Plato and paste a Gemini API key from [Google AI Studio](https://aistudio.google.com). The default model, `gemini-4-live`, works on a free key. If a session will not start, tap **Check key and find models** and pick one from the list.
+2. Open Plato and tap **Get a key**, which opens [Google AI Studio's API Keys page](https://aistudio.google.com/api-keys). Copy the key, come back and tap **Paste key**. **Show me where to click** in the app lists the steps. A key is free; people on Jio's 18-month Google AI Pro plan use the same page with the Google account the plan is on. The default model, `gemini-4-live`, works on a free key. If a session will not start, tap **Check key and find models** and pick one from the list.
 3. Allow the microphone.
 4. Turn on **Plato phone control** in Settings, Accessibility, Installed apps. On Android 13 and later a sideloaded app's switch is greyed out at first: open the app's App info, tap the three dots, choose **Allow restricted settings**, then try again.
 5. Tap the circle and say what you want, or type it.

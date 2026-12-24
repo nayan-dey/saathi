@@ -17,11 +17,16 @@ object Demo {
     var pretendReady by mutableStateOf(false)
         private set
 
+    /** While true the setup screen opens with the steps for getting a key already unfolded. */
+    var guideOpen = false
+        private set
+
     /** Returns whether to show the setup screen, or null when [intent] is not a demo request. */
     fun apply(context: Context, intent: Intent?): Boolean? {
         val state = intent?.getStringExtra("demo") ?: return null
         if (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE == 0) return null
         pretendReady = state != "fresh"
+        guideOpen = state == "guide"
         SessionState.startFresh()
         when (state) {
             "listening" -> {
@@ -45,6 +50,6 @@ object Demo {
             }
             else -> SessionState.phase.value = Phase.IDLE
         }
-        return state == "setup" || state == "fresh"
+        return state == "setup" || state == "fresh" || state == "guide"
     }
 }
