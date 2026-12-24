@@ -275,23 +275,33 @@ class ControlService : AccessibilityService() {
             fun down(px: Int) = (px * 1000f / height).roundToInt().coerceIn(0, 1000)
             lines.append("- ").append(ownerOf(cover.window))
                 .append(", hiding x ${across(area.left)} to ${across(area.right)}, y ${down(area.top)} to ${down(area.bottom)}")
-            val words = wordsIn(cover.window.root, limit = 6)
+            val words = wordsIn(cover.window.root, limit = 6, within = cover)
             if (words.isNotEmpty()) lines.append(": ").append(words.joinToString(", ") { "\"$it\"" })
             lines.append('\n')
         }
         return lines.toString()
     }
 
-    /** The first few pieces of visible text inside [root], in reading order. */
-    private fun wordsIn(root: AccessibilityNodeInfo?, limit: Int): List<String> {
+    /**
+     * The first few pieces of visible text inside [root], in reading order. With [within], only
+     * text that sits inside that floating window's part of the screen counts. A notification
+     * pops up in a window that also holds the whole pull-down panel, which reports its hidden
+     * switches as visible.
+     */
+    private fun wordsIn(root: AccessibilityNodeInfo?, limit: Int, within: Cover? = null): List<String> {
         val found = ArrayList<String>()
+        val bounds = Rect()
         var visited = 0
 
         fun visit(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > 25 || found.size >= limit || visited++ > 300) return
+            if (node == null || depth > 25 || found.size >= limit || visited++ > 400) return
             if (node.isVisibleToUser && !node.isPassword) {
                 val name = node.text?.toString()?.trim().orEmpty().ifEmpty { node.contentDescription?.toString()?.trim().orEmpty() }
-                if (name.isNotEmpty() && name !in found) found.add(name.take(60))
+                val inside = within == null || run {
+                    node.getBoundsInScreen(bounds)
+                    !bounds.isEmpty && within.holds(bounds.centerX(), bounds.centerY())
+                }
+                if (name.isNotEmpty() && inside && name !in found) found.add(name.take(60))
             }
             for (index in 0 until node.childCount) visit(node.getChild(index), depth + 1)
         }
@@ -342,7 +352,7 @@ class ControlService : AccessibilityService() {
         var best: Found? = null
         var visited = 0
 
-        fun visit(node: AccessibilityNodeInfo?, depth: Int, floatingIn: String?) {
+        fun visit(node: AccessibilityNodeInfo?, depth: Int, floatingIn: String?, within: Cover?) {
             if (node == null || depth > 40 || visited++ > 2000) return
             if (node.isVisibleToUser && !node.isPassword) {
                 val text = node.text?.toString()?.trim().orEmpty()
@@ -352,20 +362,21 @@ class ControlService : AccessibilityService() {
                 if (node.isEditable) score /= 10
                 if (score > bestScore) {
                     node.getBoundsInScreen(bounds)
-                    if (!bounds.isEmpty && bounds.centerX() in 0 until width && bounds.centerY() in 0 until height) {
+                    val inside = within == null || within.holds(bounds.centerX(), bounds.centerY())
+                    if (!bounds.isEmpty && inside && bounds.centerX() in 0 until width && bounds.centerY() in 0 until height) {
                         bestScore = score
                         best = Found(Rect(bounds), text.ifEmpty { label }, node, floatingIn)
                     }
                 }
             }
-            for (index in 0 until node.childCount) visit(node.getChild(index), depth + 1, floatingIn)
+            for (index in 0 until node.childCount) visit(node.getChild(index), depth + 1, floatingIn, within)
         }
 
-        visit(root, 0, null)
+        visit(root, 0, null, null)
         if (best == null) {
             for (cover in covers()) {
                 visited = 0
-                visit(cover.window.root, 0, ownerOf(cover.window))
+                visit(cover.window.root, 0, ownerOf(cover.window), cover)
             }
         }
         return best
@@ -673,15 +684,22 @@ class ControlService : AccessibilityService() {
                 }
             }
             "tapcovered" -> {
-                // The first tappable item of the app whose middle is under something floating.
+                // The first tappable item of the app that is partly under something floating,
+                // tapped at a point that is under it.
+                val floating = listOfNotNull(bubbleArea()) + covers().map { it.area }
                 val bounds = Rect()
+                val shared = Rect()
                 var chosen: Pair<Rect, String>? = null
                 fun visit(node: AccessibilityNodeInfo?, depth: Int) {
                     if (node == null || depth > 40 || chosen != null) return
                     if (node.isVisibleToUser && node.isClickable) {
                         node.getBoundsInScreen(bounds)
-                        if (!bounds.isEmpty && isCovered(bounds.exactCenterX(), bounds.exactCenterY())) {
-                            chosen = Rect(bounds) to (wordsIn(node, 1).firstOrNull() ?: "unnamed item")
+                        for (area in floating) {
+                            if (chosen == null && shared.setIntersect(bounds, area) &&
+                                isCovered(shared.exactCenterX(), shared.exactCenterY())
+                            ) {
+                                chosen = Rect(shared) to (wordsIn(node, 1).firstOrNull() ?: "unnamed item")
+                            }
                         }
                     }
                     for (index in 0 until node.childCount) visit(node.getChild(index), depth + 1)
