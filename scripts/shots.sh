@@ -82,6 +82,7 @@ probe windows > shots/probe-3-nothing-on-top.txt
 adb emu gsm call 5551234 || true
 shot 15-call-popup 8
 probe windows > shots/probe-4-call.txt
+probe tree > shots/probe-4-call-tree.txt
 # The page title is under the pop-up and is not a button, so this tap has nothing to press
 # directly. The pop-up stays, so it should end as "blocked", not as a tap on the pop-up.
 probe tap 218 194
@@ -104,6 +105,7 @@ settings
 adb emu sms send 5551234 "Hello from the test" || true
 sleep 3
 probe windows > shots/probe-7-message.txt
+probe tree > shots/probe-7-message-tree.txt
 probe tap 218 194
 shot 18-message-popup 1
 shot 19-message-popup-after 9

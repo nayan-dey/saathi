@@ -714,6 +714,25 @@ class ControlService : AccessibilityService() {
                     }
                 }
             }
+            "tree" -> {
+                // Everything inside each floating window, to see what it really holds.
+                val bounds = Rect()
+                fun visit(node: AccessibilityNodeInfo?, depth: Int) {
+                    if (node == null || depth > 30) return
+                    node.getBoundsInScreen(bounds)
+                    out.println(
+                        " ".repeat(depth) + "${node.className?.toString()?.substringAfterLast('.')} $bounds" +
+                            " id=${node.viewIdResourceName?.substringAfterLast('/')} text=${node.text} label=${node.contentDescription}" +
+                            (if (node.isVisibleToUser) " shown" else " hidden") + (if (node.isClickable) " tappable" else "") +
+                            (if (node.isImportantForAccessibility) "" else " unimportant") + " order=${node.drawingOrder}"
+                    )
+                    for (index in 0 until node.childCount) visit(node.getChild(index), depth + 1)
+                }
+                for (cover in covers()) {
+                    out.println("COVER ${cover.area} region ${cover.region}")
+                    visit(cover.window.root, 0)
+                }
+            }
             else -> out.println("Unknown command.")
         }
     }
