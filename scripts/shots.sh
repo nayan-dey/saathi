@@ -32,6 +32,13 @@ adb shell settings put secure accessibility_enabled 1
 sleep 4
 
 demo setup;      shot 03-setup-done 4
+# The steps for getting a key, unfolded. The activity is restarted so the setup screen starts fresh.
+adb shell am force-stop "$PKG"
+sleep 2
+adb shell settings put secure enabled_accessibility_services "$PKG/$PKG.ControlService"
+demo guide;      shot 03b-key-guide 8
+adb shell input swipe 540 1700 540 900 400
+shot 03c-key-guide-lower
 demo idle;       shot 04-home-idle
 demo error;      shot 05-home-error
 demo listening;  shot 06-listening
